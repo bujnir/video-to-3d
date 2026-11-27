@@ -4,9 +4,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgl1 l
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt .
+# CPU-only PyTorch for step 6 (feature finding): ~200 MB instead of ~2.5 GB with CUDA
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 RUN pip install --no-cache-dir -r requirements.txt flask==3.1.*
 COPY . .
-ENV PYTHONUNBUFFERED=1 DATA_DIR=/data PORT=8080
+# HF_HOME: the detector model (~600 MB) is downloaded on the first run and kept in ./runs/hf_cache
+ENV PYTHONUNBUFFERED=1 DATA_DIR=/data PORT=8080 HF_HOME=/data/hf_cache
 EXPOSE 8080
 VOLUME /data
 CMD ["python", "app/server.py"]

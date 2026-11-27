@@ -7,7 +7,8 @@ Everything for turning a video (or photos) of a room into 3D models, with our re
 
 ```
 video ──► 1 frames ──► 2 camera poses ──► 3 Gaussian splat ──► 4 smooth surface ──► 5 shapes (SketchUp style)
-          (CPU)        (CPU, COLMAP)      (GPU, RunPod)        (CPU)                 (CPU)
+          (CPU)        (CPU, COLMAP)      (GPU, RunPod)        (CPU)            │    (CPU)
+                                                                                 └──► 6 features: CCTV cameras, ... (CPU, OWLv2)
 ```
 
 ## Quick start: the app (Docker)
@@ -30,6 +31,7 @@ What you get (in `runs/<run>/output/` and in the zip):
 | `splat/` | `room.splat`, `room.ply` (standard 3D Gaussian Splatting), `flythrough.mp4`, quality renders |
 | `surface/` | `surface_topography.glb` (height colours), `surface.obj`, `surface_full.ply` |
 | `shapes/` | `shapes.dae` (SketchUp), `shapes.glb`, `shapes.obj`, `shapes_plan.png`, `shapes.json` |
+| `features/` | `features.csv` (one row per CCTV camera or other feature: room position, height, photos, score), `features.json`, `thumbs/`, `detections_2d.json` |
 | `cameras/` | `colmap/` (COLMAP model), `points.ply` (sparse point cloud), `cameras.json` |
 | top level | `report.json` (stats, timings, GPU cost), `README.txt`, `logs/` |
 
@@ -45,6 +47,7 @@ Without Docker, the same in one command: `pip install -r requirements.txt flask`
 | `3_gaussian_splat/` | `pack_for_gpu.py` (photos + COLMAP model → upload package, viewer cameras), `run_pod.py` (rent GPU, train, download, delete pod), `pod_server.py`, `train_job.sh`, `ckpt_to_web.py`, `ckpt_to_splat.py`, `splat_to_ply.py`, `gs_normalize.py` | `output/` (held-out comparison renders, quality stats, fly-through video, settings) |
 | `4_surface/` | `splat_to_mesh.py` (depth fusion → smooth mesh), `mesh_to_web.py`, `export_desktop.py` | `output/room_surface_topography.glb` (height colours), `room_surface.obj`, `room_surface_full.ply`, previews |
 | `5_shapes/` | `blockout.py` (floor plane + walls + furniture boxes) | `output/room_blocks.dae` (SketchUp), `.glb`, `.obj`, `blocks.json`, plan image |
+| `6_features/` | `features.json` (what to look for: CCTV cameras by default), `detect.py` (text-prompt detector on every frame), `locate.py` (2D finds → 3D markers on the surface, merged across photos) | in the run's `features/` folder |
 | `viewer/` | `index.html` (the demo page for the test room), `splat_viewer.js`, `screenshot_viewer.js` | all data files the page loads |
 | `app/` | `pipeline.py` (all steps in one command), `server.py` (the web app), `viewer_template.html` (results page) | |
 | `archive/` | earlier README and a downloaded copy of an older page version (local only, not in git) | |
@@ -93,6 +96,22 @@ python 5_shapes/blockout.py work/web/room_mesh.b64.txt work/gpu_in/splat_view.js
 python 4_surface/export_desktop.py work/web work/gpu_in/splat_view.json work/shapes/room_frame.json
 ```
 
+```bash
+# 6: features (CPU, or GPU if there is one): CCTV cameras by default, see 6_features/features.json
+python 6_features/detect.py work/img work/gpu_in/splat_view.json work/features --draw
+python 6_features/locate.py work/features/detections_2d.json work/gpu_in/splat_view.json work/mesh/mesh.ply work/img work/features work/shapes/blocks.json
+```
+
+### Finding CCTV cameras and other features (step 6)
+
+- **Detector:** OWLv2 (`google/owlv2-base-patch16-ensemble`, Apache 2.0) through Hugging Face transformers. It matches text prompts, so there is no training and no labelled data. Ultralytics YOLO was not used: it has no CCTV class and its AGPL licence needs a paid licence for commercial use.
+- **Add a feature:** add an entry to `6_features/features.json` (name, a few prompt wordings, threshold, colour). Example: `{"name": "Smoke detector", "prompts": ["a smoke detector on the ceiling"], "threshold": 0.2, "min_views": 2, "colour": "#7048E8"}`. Pass another file with `--features`, or skip the step with `--no-features`.
+- **From 2D to 3D:** each box is projected from its photo's camera onto the smooth surface (step 4). Finds of the same feature that land together are one object. An object counts when at least `min_views` photos found it and at least `min_ratio` (default 25%) of the photos that can see that spot found it, which removes most one-frame false alarms.
+- **Tuning:** if real CCTV cameras are missed, lower `threshold` (e.g. 0.12) or add wordings that match your cameras ("a white dome camera", "a black PTZ camera"). `--draw` saves each frame with boxes in `annotated/` to check what the detector saw. Rejected candidates and why are listed in `features.json` under `rejected`.
+- **Speed:** about 10 s per frame on a 16-core CPU (test room: 104 frames in 18 min), so the step uses at most 100 frames (`--max-frames`). On a GPU it is well under a second per frame; moving it onto the RunPod pod is the obvious speed-up. The model (~600 MB) is downloaded once.
+- **Test-room result** (with test prompts, since the room has no CCTV): no CCTV false alarms; the 4 speakers, the TV and the carafe found as confident objects, each in 33–62 photos, plus 7 weaker "please check" candidates (mostly look-alikes such as a metronome).
+- **Later:** once real scans give enough examples, a fast detector (YOLOX or RT-DETR, Apache 2.0) can be trained for the most common features.
+
 The demo page for the test room is in `viewer/` (`cd viewer && python -m http.server 8000`, then open http://localhost:8000). `1_frames/viz_features.py` and `2_camera_poses/export.py` make the extra pictures and point cloud used only by that demo page.
 
 ### Capture tips (from the test)
@@ -119,4 +138,4 @@ The demo page for the test room is in `viewer/` (`cd viewer && python -m http.se
 
 Test photos: Mip-NeRF 360 "room" (Barron et al.), from the `nvs-bench/mipnerf360` copy on Hugging Face.
 
-All tools allow commercial use: pycolmap/COLMAP (BSD), gsplat (Apache 2.0), fused-ssim (MIT), Open3D (MIT), trimesh (MIT), scikit-image (BSD), three.js (MIT), Pillow (HPND), NumPy/SciPy (BSD), ffmpeg (LGPL/GPL, run as a separate program). See `../context/PROJECT_CONTEXT.md` section 6.
+All tools allow commercial use: pycolmap/COLMAP (BSD), gsplat (Apache 2.0), OWLv2 model and transformers (Apache 2.0), PyTorch (BSD), fused-ssim (MIT), Open3D (MIT), trimesh (MIT), scikit-image (BSD), three.js (MIT), Pillow (HPND), NumPy/SciPy (BSD), ffmpeg (LGPL/GPL, run as a separate program). See `../context/PROJECT_CONTEXT.md` section 6.
