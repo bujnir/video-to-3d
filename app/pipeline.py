@@ -5,6 +5,7 @@ Usage:
     INPUT   a video file (.mp4, .mov, ...), a folder of photos, or a .zip of photos
     --fps   frames taken per second of video (2 is right for a slow walk-through)
     --steps GPU training steps: 7000 = quick preview, 15000 = standard, 30000 = best
+    --gpu   runpod (default, rents a GPU) or aws (your gpu-compute workstation; run `gpu login` first)
   The RunPod key is read from the RUNPOD_API_KEY environment variable and is only passed to
   the GPU step; it is never written to disk or to the logs.
 
@@ -29,6 +30,8 @@ ap.add_argument('--fps', type=float, default=2.0); ap.add_argument('--steps', ty
 ap.add_argument('--width', type=int, default=1000); ap.add_argument('--keep-work', action='store_true')
 ap.add_argument('--resume', action='store_true', help='skip steps that already finished in this output folder')
 ap.add_argument('--features', default=str(ROOT / '6_features' / 'features.json'), help='what step 6 looks for (CCTV cameras by default)')
+ap.add_argument('--gpu', choices=['runpod', 'aws'], default=os.environ.get('GPU_BACKEND', 'runpod'),
+                help='where to train: a rented RunPod GPU (needs RUNPOD_API_KEY) or your AWS GPU workstation (needs `gpu login`)')
 ap.add_argument('--no-features', action='store_true', help='skip step 6 (finding CCTV cameras and other features)')
 args = ap.parse_args()
 
@@ -38,7 +41,7 @@ name = args.name or src.stem
 work = out / '_work'; work.mkdir(exist_ok=True)
 (out / 'logs').mkdir(exist_ok=True)
 logf = open(out / 'logs' / 'pipeline.log', 'a', buffering=1)
-STEPS = ['Extract frames', 'Solve camera positions', 'Package for the GPU', 'Train the 3D model on a RunPod GPU',
+STEPS = ['Extract frames', 'Solve camera positions', 'Package for the GPU', 'Train the 3D model on the GPU',
          'Build the smooth surface', 'Fit the shapes', 'Find CCTV cameras and other features', 'Write all files']
 t_start = time.time(); timings = {}
 
@@ -118,9 +121,13 @@ def pack():
 
 
 def gpu():
-    if not os.environ.get('RUNPOD_API_KEY'):
-        raise RuntimeError('No RunPod API key was given.')
-    run([PY, '3_gaussian_splat/run_pod.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps], keep_key=True)
+    feat = [] if args.no_features else ['--features', args.features]  # step 6a runs on the GPU too, while we have it
+    if args.gpu == 'aws':  # the team's AWS workstation (gpu-compute); same job, same results
+        run([PY, '3_gaussian_splat/run_aws.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat])
+    else:
+        if not os.environ.get('RUNPOD_API_KEY'):
+            raise RuntimeError('No RunPod API key was given.')
+        run([PY, '3_gaussian_splat/run_pod.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat], keep_key=True)
     res = work / 'gpu_out' / 'res'; shutil.rmtree(res, ignore_errors=True); res.mkdir()
     with tarfile.open(work / 'gpu_out' / 'results.tgz') as t: t.extractall(res)
     with gzip.open(res / 'room_full.splat.gz', 'rb') as f, open(res / 'room.splat', 'wb') as g: shutil.copyfileobj(f, g)
@@ -145,7 +152,14 @@ def features():
     if args.no_features:
         log('    skipped (--no-features)'); return
     view = work / 'gpu_in' / 'splat_view.json'
-    run([PY, '6_features/detect.py', work / 'img', view, ft, '--config', args.features])
+    pod = work / 'gpu_out' / 'res' / 'features' / 'detections_2d.json'
+    cfg = json.load(open(args.features))
+    if pod.exists() and json.load(open(pod)).get('config') == cfg:
+        ft.mkdir(parents=True); shutil.copy(pod, ft / 'detections_2d.json')
+        log('    using the detections made on the GPU pod')
+    else:  # no GPU result (it failed, or the feature list changed since): detect on the CPU here
+        log('    no GPU detections for this feature list; detecting on the CPU (about 10 s per photo)')
+        run([PY, '6_features/detect.py', work / 'img', view, ft, '--config', args.features])
     run([PY, '6_features/locate.py', ft / 'detections_2d.json', view, work / 'mesh' / 'mesh.ply', work / 'img', ft, work / 'shapes' / 'blocks.json'])
     s = json.load(open(ft / 'features.json'))['summary']
     log('    ' + (', '.join(f'{v} x {k}' for k, v in s.items()) or 'nothing to look for'))

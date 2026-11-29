@@ -10,7 +10,11 @@ Writes out_dir/detections_2d.json: per frame, a box, score and feature name for 
 
 Detector: OWLv2 (google/owlv2-base-patch16-ensemble, Apache 2.0) through Hugging Face transformers.
 It matches image regions against the text prompts, so a new feature only needs a new entry in
-features.json. Runs on the GPU if there is one, otherwise on the CPU (a few seconds per frame).
+features.json. Runs on the GPU if there is one, otherwise on the CPU (about 10 s per frame).
+The pipeline runs it on the GPU machine right after training (well under a second per frame)
+and only falls back to the CPU here if that did not work.
+Needs transformers 5 (4.x preprocesses OWLv2 images differently: lower scores, missed objects,
+and the thresholds in features.json were tuned on 5).
 The model (about 600 MB) is downloaded once into the Hugging Face cache (HF_HOME).
 """
 import argparse, json, os, time
@@ -69,7 +73,7 @@ with torch.inference_mode():
         W, H = im.size; S = max(W, H)
         # OWLv2 works on a square image; pad bottom/right ourselves so boxes map back exactly
         sq = Image.new('RGB', (S, S), (128, 128, 128)); sq.paste(im, (0, 0))
-        inputs = proc(text=[prompts], images=sq, return_tensors='pt').to(dev)
+        inputs = proc(text=[prompts], images=sq, padding='max_length', return_tensors='pt').to(dev)
         res = proc.post_process_grounded_object_detection(model(**inputs), threshold=low, target_sizes=[(S, S)])[0]
         boxes, scores, labels = res['boxes'].cpu().numpy(), res['scores'].cpu().numpy(), res['labels'].cpu().numpy()
         dets = []

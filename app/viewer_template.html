@@ -829,7 +829,7 @@ onmessage = (e) => {
     document.getElementById('ft-summary').textContent = n
       ? `Found ${parts.join(', ')}. Looked for: ${d.searched.join(', ')}. Solid rings are confident finds; dashed rings are weaker and worth a check.`
       : `Nothing found. Looked for: ${d.searched.join(', ')}.`;
-    if (!n){ wrap.parentElement.hidden = true; return; }
+    if (!n){ wrap.parentElement.style.display = 'none'; return; }  // .viewer-band's display rule beats [hidden]
     d.objects.forEach((o, i) => {
       const m = document.createElement('button'); m.type = 'button'; m.className = 'ft-mark' + (o.confidence === 'check' ? ' check' : ''); m.style.setProperty('--c', o.colour);
       m.setAttribute('aria-label', `${o.id}, ${o.feature}`); m.innerHTML = '<i></i><b></b>'; m.querySelector('b').textContent = o.id;
