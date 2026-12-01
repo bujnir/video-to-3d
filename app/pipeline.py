@@ -5,6 +5,7 @@ Usage:
     INPUT   a video file (.mp4, .mov, ...), a folder of photos, or a .zip of photos
     --fps   frames taken per second of video (2 is right for a slow walk-through)
     --steps GPU training steps: 7000 = quick preview, 15000 = standard, 30000 = best
+    --gpu   runpod (default, rents a GPU) or aws (your gpu-compute workstation; run `gpu login` first)
   The RunPod key is read from the RUNPOD_API_KEY environment variable and is only passed to
   the GPU step; it is never written to disk or to the logs.
 
@@ -28,6 +29,10 @@ ap.add_argument('input'); ap.add_argument('--out', required=True); ap.add_argume
 ap.add_argument('--fps', type=float, default=2.0); ap.add_argument('--steps', type=int, default=15000)
 ap.add_argument('--width', type=int, default=1000); ap.add_argument('--keep-work', action='store_true')
 ap.add_argument('--resume', action='store_true', help='skip steps that already finished in this output folder')
+ap.add_argument('--features', default=str(ROOT / '6_features' / 'features.json'), help='what step 6 looks for (CCTV cameras by default)')
+ap.add_argument('--gpu', choices=['runpod', 'aws'], default=os.environ.get('GPU_BACKEND', 'runpod'),
+                help='where to train: a rented RunPod GPU (needs RUNPOD_API_KEY) or your AWS GPU workstation (needs `gpu login`)')
+ap.add_argument('--no-features', action='store_true', help='skip step 6 (finding CCTV cameras and other features)')
 args = ap.parse_args()
 
 src = Path(args.input).resolve()
@@ -36,8 +41,8 @@ name = args.name or src.stem
 work = out / '_work'; work.mkdir(exist_ok=True)
 (out / 'logs').mkdir(exist_ok=True)
 logf = open(out / 'logs' / 'pipeline.log', 'a', buffering=1)
-STEPS = ['Extract frames', 'Solve camera positions', 'Package for the GPU', 'Train the 3D model on a RunPod GPU',
-         'Build the smooth surface', 'Fit the shapes', 'Write all files']
+STEPS = ['Extract frames', 'Solve camera positions', 'Package for the GPU', 'Train the 3D model on the GPU',
+         'Build the smooth surface', 'Fit the shapes', 'Find CCTV cameras and other features', 'Write all files']
 t_start = time.time(); timings = {}
 
 
@@ -116,9 +121,13 @@ def pack():
 
 
 def gpu():
-    if not os.environ.get('RUNPOD_API_KEY'):
-        raise RuntimeError('No RunPod API key was given.')
-    run([PY, '3_gaussian_splat/run_pod.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps], keep_key=True)
+    feat = [] if args.no_features else ['--features', args.features]  # step 6a runs on the GPU too, while we have it
+    if args.gpu == 'aws':  # the team's AWS workstation (gpu-compute); same job, same results
+        run([PY, '3_gaussian_splat/run_aws.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat])
+    else:
+        if not os.environ.get('RUNPOD_API_KEY'):
+            raise RuntimeError('No RunPod API key was given.')
+        run([PY, '3_gaussian_splat/run_pod.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat], keep_key=True)
     res = work / 'gpu_out' / 'res'; shutil.rmtree(res, ignore_errors=True); res.mkdir()
     with tarfile.open(work / 'gpu_out' / 'results.tgz') as t: t.extractall(res)
     with gzip.open(res / 'room_full.splat.gz', 'rb') as f, open(res / 'room.splat', 'wb') as g: shutil.copyfileobj(f, g)
@@ -138,8 +147,26 @@ def shapes():
     run([PY, '4_surface/export_desktop.py', work / 'web', view, work / 'shapes' / 'room_frame.json'])
 
 
+def features():
+    ft = work / 'features'; shutil.rmtree(ft, ignore_errors=True)
+    if args.no_features:
+        log('    skipped (--no-features)'); return
+    view = work / 'gpu_in' / 'splat_view.json'
+    pod = work / 'gpu_out' / 'res' / 'features' / 'detections_2d.json'
+    cfg = json.load(open(args.features))
+    if pod.exists() and json.load(open(pod)).get('config') == cfg:
+        ft.mkdir(parents=True); shutil.copy(pod, ft / 'detections_2d.json')
+        log('    using the detections made on the GPU pod')
+    else:  # no GPU result (it failed, or the feature list changed since): detect on the CPU here
+        log('    no GPU detections for this feature list; detecting on the CPU (about 10 s per photo)')
+        run([PY, '6_features/detect.py', work / 'img', view, ft, '--config', args.features])
+    run([PY, '6_features/locate.py', ft / 'detections_2d.json', view, work / 'mesh' / 'mesh.ply', work / 'img', ft, work / 'shapes' / 'blocks.json'])
+    s = json.load(open(ft / 'features.json'))['summary']
+    log('    ' + (', '.join(f'{v} x {k}' for k, v in s.items()) or 'nothing to look for'))
+
+
 def package():
-    res, gi, sh, web = work / 'gpu_out' / 'res', work / 'gpu_in', work / 'shapes', work / 'web'
+    res, gi, sh, web, ft = work / 'gpu_out' / 'res', work / 'gpu_in', work / 'shapes', work / 'web', work / 'features'
     d = {k: out / k for k in ('viewer', 'splat', 'surface', 'shapes', 'cameras')}
     for p in d.values(): p.mkdir(exist_ok=True)
     # splat
@@ -162,6 +189,16 @@ def package():
             if m.name.startswith('data/sparse/0/'):
                 (d['cameras'] / 'colmap' / Path(m.name).name).write_bytes(t.extractfile(m).read())
     shutil.copy(gi / 'points.ply', d['cameras'] / 'points.ply'); shutil.copy(gi / 'splat_view.json', d['cameras'] / 'cameras.json')
+    # features (step 6)
+    feat = json.load(open(ft / 'features.json')) if (ft / 'features.json').exists() else None
+    shutil.rmtree(out / 'features', ignore_errors=True); shutil.rmtree(d['viewer'] / 'thumbs', ignore_errors=True)
+    if feat:
+        d['features'] = out / 'features'; d['features'].mkdir()
+        for f in ('features.json', 'features.csv', 'detections_2d.json'): shutil.copy(ft / f, d['features'] / f)
+        shutil.copytree(ft / 'thumbs', d['features'] / 'thumbs')
+        shutil.copytree(ft / 'thumbs', d['viewer'] / 'thumbs'); shutil.copy(ft / 'features.json', d['viewer'] / 'features.json')
+    elif (d['viewer'] / 'features.json').exists():
+        (d['viewer'] / 'features.json').unlink()
 
     # viewer data
     v = d['viewer']
@@ -188,7 +225,8 @@ def package():
 
     stats = {'frames_used': sfm.get('images'), 'cameras_solved': sfm['reg_images'], 'points3D': sfm['points3D'],
              'splats': conv['splats_total'], 'psnr': round(val['psnr'], 1), 'ssim': round(val['ssim'], 3),
-             'surface_triangles': web_info['triangles'], 'shape_boxes': blk['boxes'], 'shape_objects': blk['objects']}
+             'surface_triangles': web_info['triangles'], 'shape_boxes': blk['boxes'], 'shape_objects': blk['objects'],
+             'features_found': feat['summary'] if feat else None}
     groups = [('Photo-real model (Gaussian splat)', 'splat', {'room.splat': 'open at superspl.at/editor or other splat viewers',
               'room.ply': 'standard 3D Gaussian Splatting file (SuperSplat, Postshot, Blender add-ons)',
               'flythrough.mp4': 'video rendered from the model'}),
@@ -196,6 +234,8 @@ def package():
                'surface.obj': 'plain mesh, same coordinates as the shapes', 'surface_full.ply': 'full-detail mesh (MeshLab, CloudCompare)'}),
               ('Shapes', 'shapes', {'shapes.dae': 'SketchUp: File > Import', 'shapes.glb': 'Blender, web viewers', 'shapes.obj': 'most 3D apps',
                'shapes_plan.png': 'plan view of the boxes', 'shapes.json': 'box list (room coordinates)'}),
+              ('Features found (CCTV cameras, ...)', 'features', {'features.csv': 'one row per object: room position, height, photos, score',
+               'features.json': 'same, plus every photo it was found in (viewer coordinates)', 'detections_2d.json': 'raw detector boxes per photo'}),
               ('Cameras', 'cameras', {'points.ply': 'sparse 3D point cloud', 'cameras.json': 'camera positions used by the viewer'})]
     files = [{'group': g, 'items': [{'path': f'{folder}/{f}', 'what': w, 'mb': mb(out / folder / f)} for f, w in items.items() if (out / folder / f).exists()]}
              for g, folder, items in groups]
@@ -223,7 +263,7 @@ def package():
 
 # ---------------------------------------------------------------- run
 try:
-    for i, fn in enumerate([frames, poses, pack, gpu, surface, shapes, package]):
+    for i, fn in enumerate([frames, poses, pack, gpu, surface, shapes, features, package]):
         step(i, fn)
     status(len(STEPS), 'Done', state='done')
     log(f'Done in {round((time.time() - t_start) / 60, 1)} min. Results: {out}')

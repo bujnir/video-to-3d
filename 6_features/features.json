@@ -1,0 +1,13 @@
+{
+  "_help": "What step 6 looks for. Add an entry to find something new: no training needed. 'prompts' are short descriptions the detector matches against (several wordings help), 'threshold' is the minimum detector score (0-1; lower finds more but adds false alarms), 'min_views' is how many photos must see it before it counts.",
+  "model": "google/owlv2-base-patch16-ensemble",
+  "features": [
+    {
+      "name": "CCTV camera",
+      "prompts": ["a cctv camera", "a security camera", "a surveillance camera", "a dome camera on the ceiling", "a bullet camera mounted on a wall"],
+      "threshold": 0.2,
+      "min_views": 2,
+      "colour": "#E5484D"
+    }
+  ]
+}

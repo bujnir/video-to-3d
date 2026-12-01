@@ -105,6 +105,26 @@ button[aria-pressed="true"]{background:#FF7A3D;border-color:#FF7A3D;color:#160A0
 .seg button{border:0;border-radius:0}
 .seg button+button{border-left:1px solid #3A4A58}
 @media (max-width:560px){#blkwrap{aspect-ratio:4/5}}
+#ftwrap{position:relative;width:100%;aspect-ratio:16/10;max-width:100%;background:#0D1319;overflow:hidden}
+#ft-splat{position:absolute;inset:0;display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+#ft-splat:active{cursor:grabbing}
+#ft-marks{position:absolute;inset:0;pointer-events:none}
+.ft-mark{position:absolute;transform:translate(-50%,-50%);pointer-events:auto;cursor:pointer;border:0;padding:0;background:none;display:flex;align-items:center;gap:6px}
+.ft-mark i{display:block;width:var(--d,22px);height:var(--d,22px);min-width:14px;min-height:14px;border:3px solid var(--c);border-radius:50%;box-shadow:0 0 0 2px rgba(13,19,25,.65),inset 0 0 0 2px rgba(13,19,25,.45)}
+.ft-mark b{font:600 .72rem/1 var(--f-mono);color:#fff;background:var(--c);padding:3px 6px;border-radius:3px;white-space:nowrap;transform:translateX(calc(var(--d,22px) / 2 - 4px))}
+.ft-mark[hidden]{display:none}
+.ft-mark.check i{border-style:dashed}
+.ft-mark.check b{opacity:.85}
+.ft-mark[aria-current="true"] i{border-width:4px;box-shadow:0 0 0 3px #fff}
+#ft-status{position:absolute;inset:0;display:grid;place-items:center;font:500 .9rem var(--f-mono);color:#9FB0BE;pointer-events:none}
+#ft-status[hidden]{display:none}
+.ft-list{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+.ft-list button{width:100%;display:grid;grid-template-columns:72px minmax(0,1fr);gap:10px;align-items:center;text-align:left;background:var(--surface);color:var(--ink);border:1px solid var(--rule);border-radius:6px;padding:8px;cursor:pointer;font:inherit}
+.ft-list button[aria-current="true"]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.ft-list img{width:72px;height:72px;object-fit:cover;border-radius:4px;background:#0D1319}
+.ft-list strong{display:block;font-size:.92rem}
+.ft-list span{display:block;font-size:.8rem;color:var(--muted)}
+@media (max-width:560px){#ftwrap{aspect-ratio:4/5}}
 #status{position:absolute;inset:0;display:grid;place-items:center;font:500 .9rem var(--f-mono);color:#9FB0BE}
 
 .note{background:var(--surface);border:1px solid var(--rule);border-radius:6px;padding:16px 18px;display:flex;flex-direction:column;gap:8px}
@@ -208,6 +228,27 @@ li+li{margin-top:4px}
     </div>
   </div>
   <p class="lead" style="font-size:1rem">Floor, walls and a box for each piece of furniture, fitted automatically. "Both" draws the shapes over the photo-real model to check the fit; "Shapes" shows the clean model. The near wall hides itself when you orbit outside the room.</p>
+</section>
+<section aria-labelledby="ft-h" id="ft-section" style="gap:14px" hidden>
+  <h2 id="ft-h">Features found</h2>
+  <p class="lead" style="font-size:1rem" id="ft-summary">Loading…</p>
+  <div class="viewer-band">
+    <div id="ftwrap">
+      <canvas id="ft-splat" aria-label="Photo-real model of the room with a marker on every feature found"></canvas>
+      <div id="ft-marks"></div>
+      <div class="legend">drag to orbit · scroll or pinch to zoom · click a marker or a card to see its best photo</div>
+      <div id="ft-status">Scroll here to load the model…</div>
+    </div>
+    <div class="vbar">
+      <div class="vbtns">
+        <button id="ft-prev" type="button">Previous find</button>
+        <button id="ft-next" type="button">Next find</button>
+      </div>
+      <span class="note-inline" id="ft-where" aria-live="polite"></span>
+    </div>
+  </div>
+  <ul class="ft-list" id="ft-list"></ul>
+  <p class="lead" style="font-size:.9rem;color:var(--muted)">Found by a text-prompt detector (OWLv2) in every photo, then placed on the surface model from each photo's camera position. An object counts only when several photos agree. To look for something else, add it to <code>6_features/features.json</code>.</p>
 </section>
 <section aria-labelledby="dl-h" style="gap:14px">
   <h2 id="dl-h">Files</h2>
@@ -746,6 +787,81 @@ onmessage = (e) => {
   }
   if ('IntersectionObserver' in window) new IntersectionObserver(e => { if (e[0].isIntersecting) start(); }, {rootMargin: '400px'}).observe(wrap);
   else start();
+})();
+</script>
+<script>
+/* Features found (step 6): markers over a lazily loaded splat viewer, plus a card per object */
+(function(){
+  const sec = document.getElementById('ft-section'), wrap = document.getElementById('ftwrap'), st = document.getElementById('ft-status');
+  const marks = document.getElementById('ft-marks'), list = document.getElementById('ft-list'), where = document.getElementById('ft-where');
+  const setStatus = t => { st.textContent = t; st.hidden = !t; };
+  let F = null, sv = null, last = null, cur = -1;
+  const pct = x => Math.round(x * 100) + '%';
+
+  function place(){
+    if (!last || !F) return;
+    const [v, f, W, H] = last, s = W / Math.max(1, wrap.clientWidth);
+    F.objects.forEach((o, i) => {
+      const [x, y, z] = o.position;
+      const cx = v[0]*x + v[4]*y + v[8]*z + v[12], cy = v[1]*x + v[5]*y + v[9]*z + v[13], cz = v[2]*x + v[6]*y + v[10]*z + v[14];
+      const el = marks.children[i];
+      if (cz <= 0.02){ el.hidden = true; return; }
+      const u = (f * cx / cz + W / 2) / s, w = (f * cy / cz + H / 2) / s;
+      el.hidden = u < -40 || w < -40 || u > wrap.clientWidth + 40 || w > wrap.clientHeight + 40;
+      el.style.left = u + 'px'; el.style.top = w + 'px';
+      el.style.setProperty('--d', Math.max(14, Math.min(90, f * o.size / cz / s * 1.2)) + 'px');
+    });
+  }
+
+  function select(i){
+    if (!F || !F.objects.length) return;
+    cur = (i + F.objects.length) % F.objects.length;
+    const o = F.objects[cur];
+    [...marks.children].forEach((el, k) => el.setAttribute('aria-current', k === cur));
+    [...list.querySelectorAll('button')].forEach((el, k) => el.setAttribute('aria-current', k === cur));
+    where.textContent = `${o.id}: best photo ${o.best.frame}, found in ${o.views} of ${o.visible_in} photos that see it`;
+    if (sv) sv.photo(o.best.cam_index); else start();
+  }
+
+  function build(d){
+    F = d; sec.hidden = false;
+    const n = d.objects.length, parts = Object.entries(d.summary).filter(([, c]) => c > 0).map(([k, c]) => `${c} × ${k}`);
+    document.getElementById('ft-summary').textContent = n
+      ? `Found ${parts.join(', ')}. Looked for: ${d.searched.join(', ')}. Solid rings are confident finds; dashed rings are weaker and worth a check.`
+      : `Nothing found. Looked for: ${d.searched.join(', ')}.`;
+    if (!n){ wrap.parentElement.style.display = 'none'; return; }  // .viewer-band's display rule beats [hidden]
+    d.objects.forEach((o, i) => {
+      const m = document.createElement('button'); m.type = 'button'; m.className = 'ft-mark' + (o.confidence === 'check' ? ' check' : ''); m.style.setProperty('--c', o.colour);
+      m.setAttribute('aria-label', `${o.id}, ${o.feature}`); m.innerHTML = '<i></i><b></b>'; m.querySelector('b').textContent = o.id;
+      m.addEventListener('click', () => select(i)); marks.appendChild(m);
+      const li = document.createElement('li'), b = document.createElement('button'); b.type = 'button';
+      const img = document.createElement('img'); img.src = o.thumb; img.alt = `${o.feature} in photo ${o.best.frame}`; img.loading = 'lazy';
+      const t = document.createElement('div');
+      const h = o.room ? ` · ${pct(o.room.height_of_wall)} of wall height` : '';
+      t.innerHTML = '<strong></strong><span></span><span></span>';
+      t.children[0].textContent = `${o.id} · ${o.feature}`;
+      t.children[1].textContent = `${o.confidence === 'check' ? 'please check · ' : ''}score ${o.score.toFixed(2)} · ${o.views} of ${o.visible_in} photos`;
+      t.children[2].textContent = o.room ? `x ${o.room.x}, z ${o.room.z}${h}` : '';
+      b.append(img, t); b.addEventListener('click', () => select(i)); li.appendChild(b); list.appendChild(li);
+    });
+    document.getElementById('ft-prev').addEventListener('click', () => select(cur - 1));
+    document.getElementById('ft-next').addEventListener('click', () => select(cur + 1));
+    new ResizeObserver(place).observe(wrap);
+    if ('IntersectionObserver' in window) new IntersectionObserver(e => { if (e[0].isIntersecting) start(); }, {rootMargin: '400px'}).observe(wrap);
+    else start();
+  }
+
+  let started = false;
+  function start(){
+    if (started || !F) return; started = true;
+    if (!window.SplatViewer){ setStatus('3D viewer could not start.'); return; }
+    fetch('splat_view.json').then(r => r.json()).then(v => {
+      sv = SplatViewer(document.getElementById('ft-splat'), { parts: ['room_part0.b64.txt', 'room_part1.b64.txt'], view: v, onStatus: setStatus, onDraw: (view, f, W, H) => { last = [view, f, W, H]; place(); } });
+      if (sv && F.objects.length) select(cur < 0 ? 0 : cur);
+    });
+  }
+
+  fetch('features.json').then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(build).catch(() => {});
 })();
 </script>
 <script>

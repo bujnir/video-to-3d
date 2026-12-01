@@ -1,8 +1,11 @@
 """Train a Gaussian splat on a rented RunPod GPU, then delete the pod.
 
-Usage:  python run_pod.py data.tgz out_dir [steps]
-  data.tgz  from pack_for_gpu.py (photos + COLMAP model)
-  steps     training steps, default 15000 (7000 = quicker preview)
+Usage:  python run_pod.py data.tgz out_dir [steps] [--features features.json]
+  data.tgz    from pack_for_gpu.py (photos + COLMAP model)
+  steps       training steps, default 15000 (7000 = quicker preview)
+  --features  also run step 6a (6_features/detect.py: CCTV cameras, ...) on the GPU after training,
+              with this config. Needs splat_view.json next to data.tgz. Results come back in
+              results.tgz as features/detections_2d.json. If it fails, training results still come back.
 Needs RUNPOD_API_KEY in the environment. The key is only sent to RunPod's API and never printed.
 
 What it does:
@@ -67,7 +70,7 @@ def create_pod(token):
     raise RuntimeError(f'no GPU pod could be created: {last}')
 
 
-def main(data_tgz, out_dir, steps=15000):
+def main(data_tgz, out_dir, steps=15000, features=None):
     if not os.environ.get('RUNPOD_API_KEY'):
         raise SystemExit('RUNPOD_API_KEY is not set.')
     os.makedirs(out_dir, exist_ok=True)
@@ -92,6 +95,10 @@ def main(data_tgz, out_dir, steps=15000):
         job(base, token, 'PUT', '/f/data.tgz', open(data_tgz, 'rb').read(), timeout=1800)
         for name in ('ckpt_to_web.py', 'ckpt_to_splat.py'):
             job(base, token, 'PUT', '/f/' + name, open(os.path.join(HERE, name), 'rb').read())
+        if features:  # the job runs the detector when detect.py is there
+            for dst, src in (('splat_view.json', os.path.join(os.path.dirname(os.path.abspath(data_tgz)), 'splat_view.json')),
+                             ('features.json', features), ('detect.py', os.path.join(HERE, '..', '6_features', 'detect.py'))):
+                job(base, token, 'PUT', '/f/' + dst, open(src, 'rb').read())
         script = f'export STEPS={int(steps)}\n'.encode() + open(os.path.join(HERE, 'train_job.sh'), 'rb').read()
         job(base, token, 'POST', '/run', script)
         last = ''
@@ -103,11 +110,14 @@ def main(data_tgz, out_dir, steps=15000):
                 print(tail.splitlines()[-1][-200:], flush=True); last = tail
             if not st.get('running'):
                 break
-        full = job(base, token, 'GET', '/log?n=60').decode(errors='replace')
+        full = job(base, token, 'GET', '/log?n=250').decode(errors='replace')
         if st.get('exit') != 0 or 'ALL_DONE' not in full:
             raise RuntimeError('GPU job failed. Last log lines:\n' + full[-3000:])
         print('downloading results', flush=True)
         open(os.path.join(out_dir, 'results.tgz'), 'wb').write(job(base, token, 'GET', '/f/results.tgz', timeout=3600))
+        if features:
+            print('features: ' + ('found on the GPU' if 'FEATURES_FAILED' not in full and '== stage: features' in full
+                                  else 'GPU detection failed, the pipeline will run it on the CPU'), flush=True)
         ok = True
     finally:
         try:
@@ -121,4 +131,7 @@ def main(data_tgz, out_dir, steps=15000):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 15000)
+    a = sys.argv[1:]; feat = None
+    if '--features' in a:
+        k = a.index('--features'); feat = a[k + 1]; del a[k:k + 2]
+    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat)
