@@ -229,6 +229,11 @@ li+li{margin-top:4px}
   </div>
   <p class="lead" style="font-size:1rem">Floor, walls and a box for each piece of furniture, fitted automatically. "Both" draws the shapes over the photo-real model to check the fit; "Shapes" shows the clean model. The near wall hides itself when you orbit outside the room.</p>
 </section>
+<section aria-labelledby="plan-h" id="plan-section" style="gap:14px">
+  <h2 id="plan-h">Floor plan</h2>
+  <figure style="margin:0"><img id="plan-img" src="plan.svg" alt="Floor plan of the room seen from above" style="background:#fff;padding:8px" onerror="document.getElementById('plan-section').hidden=true"></figure>
+  <p class="lead" style="font-size:1rem">The room seen straight from above, drawn like a construction plan. The surface is cut horizontally at about 40% of the wall height: what the cut hits is solid black (walls, cupboards, door frames), and what lies below it (beds, tables, sinks) is grey. Found features are marked. Sizes are in model units until a real-world measurement is added. The same plan is in plan/plan.dxf for CAD.</p>
+</section>
 <section aria-labelledby="ft-h" id="ft-section" style="gap:14px" hidden>
   <h2 id="ft-h">Features found</h2>
   <p class="lead" style="font-size:1rem" id="ft-summary">Loading…</p>
@@ -256,7 +261,7 @@ li+li{margin-top:4px}
   <div id="files" class="note"></div>
 </section>
 <footer class="foot">
-  <div><strong>Pipeline:</strong> frames (ffmpeg) → camera poses (COLMAP) → Gaussian splat (gsplat on a RunPod GPU) → smooth surface (TSDF fusion) → shapes (plane and box fitting). All models are in relative units until a real-world scale is added.</div>
+  <div><strong>Pipeline:</strong> frames (ffmpeg) → camera poses (COLMAP) → Gaussian splat (gsplat on a cloud GPU) → smooth surface (TSDF fusion) → shapes (plane and box fitting) → features (OWLv2 text-prompt detector). All models are in relative units until a real-world scale is added.</div>
 </footer>
 </div>
 

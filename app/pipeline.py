@@ -14,6 +14,7 @@ Output folder:
   splat/    room.splat, room.ply (standard 3DGS), quality renders, fly-through video
   surface/  surface_topography.glb (height colours), surface.obj, surface_full.ply
   shapes/   shapes.dae (SketchUp), shapes.glb, shapes.obj, shapes_plan.png, shapes.json
+  plan/     plan.svg, plan.dxf, plan.png (2D floor plan seen from above)
   cameras/  colmap/ (COLMAP model), points.ply (sparse point cloud), cameras.json
   report.json, README.txt, logs/pipeline.log, and NAME.zip with all of the above
 """
@@ -32,6 +33,8 @@ ap.add_argument('--resume', action='store_true', help='skip steps that already f
 ap.add_argument('--features', default=str(ROOT / '6_features' / 'features.json'), help='what step 6 looks for (CCTV cameras by default)')
 ap.add_argument('--gpu', choices=['runpod', 'aws'], default=os.environ.get('GPU_BACKEND', 'runpod'),
                 help='where to train: a rented RunPod GPU (needs RUNPOD_API_KEY) or your AWS GPU workstation (needs `gpu login`)')
+ap.add_argument('--matching', choices=['auto', 'exhaustive', 'sequential'], default='auto',
+                help='how COLMAP pairs frames: every pair (exhaustive, slower, best for hard rooms) or time neighbours (sequential); auto = exhaustive up to 150 frames')
 ap.add_argument('--no-features', action='store_true', help='skip step 6 (finding CCTV cameras and other features)')
 args = ap.parse_args()
 
@@ -108,7 +111,7 @@ def frames():
 
 def poses():
     n = len(list((work / 'img').glob('*.jpg')))
-    run([PY, '2_camera_poses/sfm.py', work, 'exhaustive' if n <= 150 else 'sequential'], env_extra={'GLOG_minloglevel': '1'})  # COLMAP: warnings only
+    run([PY, '2_camera_poses/sfm.py', work, args.matching if args.matching != 'auto' else ('exhaustive' if n <= 150 else 'sequential')], env_extra={'GLOG_minloglevel': '1'})  # COLMAP: warnings only
     lg = json.load(open(work / 'sfm' / 'log.json'))
     log(f"    {lg['reg_images']} of {n} frames placed, {lg['points3D']:,} 3D points")
     if lg['reg_images'] < max(10, 0.4 * n):
@@ -199,6 +202,11 @@ def package():
         shutil.copytree(ft / 'thumbs', d['viewer'] / 'thumbs'); shutil.copy(ft / 'features.json', d['viewer'] / 'features.json')
     elif (d['viewer'] / 'features.json').exists():
         (d['viewer'] / 'features.json').unlink()
+    # 2D floor plan (looking straight down, like a construction plan), with the found features marked
+    d['plan'] = out / 'plan'; d['plan'].mkdir(exist_ok=True)
+    run([PY, '5_shapes/floor_plan.py', web, sh / 'room_frame.json', sh / 'blocks.json', d['plan'],
+         *([ft / 'features.csv'] if feat else [])])
+    shutil.copy(d['plan'] / 'plan.svg', d['viewer'] / 'plan.svg')
 
     # viewer data
     v = d['viewer']
@@ -207,10 +215,16 @@ def package():
         (v / f'room_part{k}.b64.txt').write_text(base64.b64encode((res / 'web' / f'room_part{k}.bin').read_bytes()).decode())
     shutil.copy(gi / 'splat_view.json', v / 'splat_view.json'); shutil.copy(sh / 'blocks.json', v / 'blocks.json')
     shutil.copy(web / 'room_mesh.b64.txt', v / 'room_mesh.b64.txt')
+    import numpy as np
     from PIL import Image
-    first = sorted(glob.glob(str(res / 'renders' / '*.png')))
-    if first:
-        im = Image.open(first[0]).convert('RGB'); im.thumbnail((1400, 1400)); im.save(v / 'compare.jpg', quality=88)
+    renders = sorted(glob.glob(str(res / 'renders' / '*.png')))  # each: held-out photo | model render, side by side
+    if renders:
+        def psnr(p):
+            a = np.asarray(Image.open(p).convert('RGB'), np.float32); w = a.shape[1] // 2
+            return 10 * np.log10(255 ** 2 / max(float(((a[:, :w] - a[:, w:2 * w]) ** 2).mean()), 1e-6))
+        sc = {p: psnr(p) for p in renders}; mid = float(np.median(list(sc.values())))
+        pick = min(renders, key=lambda p: abs(sc[p] - mid))  # a typical frame, not the best or the worst
+        im = Image.open(pick).convert('RGB'); im.thumbnail((1400, 1400)); im.save(v / 'compare.jpg', quality=88)
     val = json.load(open(sorted(glob.glob(str(res / 'stats' / 'val_step*.json')))[-1]))
     conv = json.load(open(res / 'web' / 'web_convert.json'))
     run_info = json.load(open(work / 'gpu_out' / 'gpu_run.json'))
@@ -234,6 +248,8 @@ def package():
                'surface.obj': 'plain mesh, same coordinates as the shapes', 'surface_full.ply': 'full-detail mesh (MeshLab, CloudCompare)'}),
               ('Shapes', 'shapes', {'shapes.dae': 'SketchUp: File > Import', 'shapes.glb': 'Blender, web viewers', 'shapes.obj': 'most 3D apps',
                'shapes_plan.png': 'plan view of the boxes', 'shapes.json': 'box list (room coordinates)'}),
+              ('Floor plan (2D, seen from above)', 'plan', {'plan.svg': 'drawing, sharp at any zoom (browser, Illustrator, Inkscape)',
+               'plan.dxf': 'CAD (AutoCAD, LibreCAD, DraftSight): layers WALLS, BELOW_CUT, FEATURES', 'plan.png': 'picture'}),
               ('Features found (CCTV cameras, ...)', 'features', {'features.csv': 'one row per object: room position, height, photos, score',
                'features.json': 'same, plus every photo it was found in (viewer coordinates)', 'detections_2d.json': 'raw detector boxes per photo'}),
               ('Cameras', 'cameras', {'points.ply': 'sparse 3D point cloud', 'cameras.json': 'camera positions used by the viewer'})]

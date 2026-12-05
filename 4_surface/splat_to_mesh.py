@@ -25,8 +25,18 @@ raw = np.fromfile(splat_path, dtype=np.uint8).reshape(-1, 32)
 pos = raw[:, :12].copy().view(np.float32).reshape(-1, 3)
 scl = raw[:, 12:24].copy().view(np.float32).reshape(-1, 3)
 alpha = raw[:, 27] / 255.0
-keep = (alpha > 0.25) & (scl.max(1) < float(os.environ.get('SMAX', 0.08)))
-lo, hi = np.percentile(pos[keep], 0.5, 0), np.percentile(pos[keep], 99.5, 0)
+smax = float(os.environ.get('SMAX', 0.08))
+# scenes come out in different units (COLMAP has no metric scale): if the grid would be too big,
+# use bigger voxels and loosen the blob-size limit by the same factor, so every scene gets a similar grid
+solid = alpha > 0.25
+lo, hi = np.percentile(pos[solid], 1, 0), np.percentile(pos[solid], 99, 0)
+k = max(1.0, (np.prod((hi - lo) / voxel) / float(os.environ.get('VMAX', 24e6))) ** (1 / 3))
+if k > 1:
+    print(f'large scene ({np.round(hi - lo, 1).tolist()} units): voxel {voxel} -> {voxel * k:.4f}')
+    voxel, smax = float(voxel * k), float(smax * k)
+keep = solid & (scl.max(1) < smax)
+pl = 1 if k > 1 else 0.5  # large scenes: trim the far-away floaters a bit harder
+lo, hi = np.percentile(pos[keep], pl, 0), np.percentile(pos[keep], 100 - pl, 0)
 keep &= np.all((pos > lo) & (pos < hi), 1)
 P, S = pos[keep].astype(np.float64), scl[keep].max(1)
 print(f'gaussians {len(pos):,} -> surface candidates {len(P):,}')

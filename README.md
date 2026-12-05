@@ -31,6 +31,7 @@ What you get (in `runs/<run>/output/` and in the zip):
 | `splat/` | `room.splat`, `room.ply` (standard 3D Gaussian Splatting), `flythrough.mp4`, quality renders |
 | `surface/` | `surface_topography.glb` (height colours), `surface.obj`, `surface_full.ply` |
 | `shapes/` | `shapes.dae` (SketchUp), `shapes.glb`, `shapes.obj`, `shapes_plan.png`, `shapes.json` |
+| `plan/` | `plan.svg`, `plan.dxf` (CAD, layers WALLS / BELOW_CUT / FEATURES), `plan.png`: 2D floor plan seen from above, cut at 40% of wall height |
 | `features/` | `features.csv` (one row per CCTV camera or other feature: room position, height, photos, score), `features.json`, `thumbs/`, `detections_2d.json` |
 | `cameras/` | `colmap/` (COLMAP model), `points.ply` (sparse point cloud), `cameras.json` |
 | top level | `report.json` (stats, timings, GPU cost), `README.txt`, `logs/` |
@@ -48,7 +49,7 @@ Without Docker, the same in one command: `pip install -r requirements.txt flask`
 | `2_camera_poses/` | `sfm.py` (COLMAP: where each photo was taken + sparse 3D points), `export.py` (point cloud for the page) | `output/sparse_model/` (COLMAP model), `output/log.json` |
 | `3_gaussian_splat/` | `pack_for_gpu.py` (photos + COLMAP model → upload package, viewer cameras), `run_pod.py` (rent GPU, train, download, delete pod), `run_aws.py` (same on the AWS workstation), `pod_server.py`, `train_job.sh`, `ckpt_to_web.py`, `ckpt_to_splat.py`, `splat_to_ply.py`, `gs_normalize.py` | `output/` (held-out comparison renders, quality stats, fly-through video, settings) |
 | `4_surface/` | `splat_to_mesh.py` (depth fusion → smooth mesh), `mesh_to_web.py`, `export_desktop.py` | `output/room_surface_topography.glb` (height colours), `room_surface.obj`, `room_surface_full.ply`, previews |
-| `5_shapes/` | `blockout.py` (floor plane + walls + furniture boxes) | `output/room_blocks.dae` (SketchUp), `.glb`, `.obj`, `blocks.json`, plan image |
+| `5_shapes/` | `blockout.py` (floor plane + walls + furniture boxes), `floor_plan.py` (2D plan: horizontal cut through the surface, walls solid, furniture below the cut in grey, confident features marked) | `output/room_blocks.dae` (SketchUp), `.glb`, `.obj`, `blocks.json`, plan image |
 | `6_features/` | `features.json` (what to look for: CCTV cameras by default), `detect.py` (text-prompt detector on every frame), `locate.py` (2D finds → 3D markers on the surface, merged across photos) | in the run's `features/` folder |
 | `viewer/` | `index.html` (the demo page for the test room), `splat_viewer.js`, `screenshot_viewer.js` | all data files the page loads |
 | `app/` | `pipeline.py` (all steps in one command), `server.py` (the web app), `viewer_template.html` (results page) | |
@@ -97,6 +98,7 @@ mkdir -p work/web && python 4_surface/mesh_to_web.py work/mesh/mesh.ply work/web
 # 5: shapes (CPU), then desktop copies of the surface in the same coordinates
 python 5_shapes/blockout.py work/web/room_mesh.b64.txt work/gpu_in/splat_view.json work/shapes
 python 4_surface/export_desktop.py work/web work/gpu_in/splat_view.json work/shapes/room_frame.json
+python 5_shapes/floor_plan.py work/web work/shapes/room_frame.json work/shapes/blocks.json work/plan [work/features/features.csv]
 ```
 
 ```bash
@@ -124,6 +126,11 @@ The demo page for the test room is in `viewer/` (`cd viewer && python -m http.se
 - 70–80% overlap between neighbouring frames. With every 6th test photo only 29 of 52 joined; with every 3rd, all 104 did.
 - Good light and visual detail. Plain white walls give almost no features.
 - Don't only spin in place: the camera must also move (e.g. two heights).
+- Walk the room, don't film from one seat. Lecture room LS102 was filmed from one seat while turning: the model looked fine from there, but the surface, shapes and floor plan were patchy guesswork.
+- Avoid mirrors and mirrored wardrobes, and pass slowly through doorways. A bedroom with white walls, low light and a mirrored wardrobe would not join into one model (at best 84 of 347 frames); its tiled en-suite joined fine (94 of 103, 33 dB).
+- Film in 1080p or 4K. Both test videos were under 900 px, which limits detail and small finds.
+- If many frames fail to join, try `--fps 6` and `--matching exhaustive` (compares every frame with every other; slower).
+- Scenes come out in different model units (COLMAP has no real scale); the surface step now scales its voxel size to the scene. Tiered rooms (lecture halls) still break the box shapes, which assume one flat floor.
 
 ## Opening the files
 
