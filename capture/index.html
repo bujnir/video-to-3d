@@ -24,12 +24,25 @@
   textarea { width:100%; height:170px; margin-top:12px; font:12px/1.4 ui-monospace, Consolas, monospace; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:10px; }
   #thumbs { display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; margin-top:12px; }
   #thumbs img { width:100%; border-radius:6px; display:block; }
-  /* On top of the camera view during AR */
+  /* On top of the camera view during AR; the page itself must not cover the camera */
+  html.ar, html.ar body { background:transparent; } html.ar main { visibility:hidden; }
   #overlay { display:none; position:fixed; inset:0; color:#fff; pointer-events:none; }
   #hint { position:absolute; left:12px; right:12px; top:48px; border-radius:12px; padding:14px 16px; font-size:1.25rem; font-weight:600; text-align:center; background:rgba(0,0,0,.6); }
   #hint.bad { background:#b3261e; } #hint.warn { background:#8a5600; } #hint.good { background:rgba(16,94,56,.85); }
   #bar { position:absolute; left:12px; right:12px; bottom:28px; display:flex; gap:12px; align-items:center; background:rgba(0,0,0,.6); border-radius:12px; padding:10px 14px; }
   #count { flex:1; font-variant-numeric:tabular-nums; }
+  #marks { position:absolute; inset:0; width:100%; height:100%; }
+  #marks line { stroke-width:6; stroke-linecap:round; }
+  #marks text { font:700 20px system-ui, sans-serif; text-anchor:middle; fill:#fff; stroke:#000; stroke-width:4px; paint-order:stroke; }
+  #aim { position:absolute; left:50%; top:50%; width:44px; height:44px; margin:-22px 0 0 -22px; border:3px solid #fff; border-radius:50%; box-shadow:0 0 0 2px #000, inset 0 0 0 2px #000; }
+  #aim::after { content:''; position:absolute; left:50%; top:50%; width:6px; height:6px; margin:-3px; border-radius:50%; background:#fff; box-shadow:0 0 0 2px #000; }
+  #aim.off { opacity:.35; }
+  #corners { position:absolute; left:12px; right:12px; bottom:112px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  #chips { flex:1 1 100%; display:flex; gap:6px; flex-wrap:wrap; }
+  #chips span { background:rgba(0,0,0,.7); border:2px solid #ffb74d; border-radius:9px; padding:4px 9px; font-weight:600; }
+  #chips span.ok { background:rgba(16,94,56,.95); border-color:#7fe0a8; }
+  #corners button { pointer-events:auto; margin:0; width:auto; background:#fff; color:#111; }
+  #mark { flex:1; }
   #stop { pointer-events:auto; width:auto; margin:0; background:#fff; color:#111; }
 </style>
 </head>
@@ -40,9 +53,12 @@
   <h2>How to film</h2>
   <ul>
     <li>Turn the lights on. Start by pointing at the floor and moving slowly.</li>
-    <li>Walk around the edge of the room, looking across to the far side.</li>
+    <li>Mark each corner: put the circle where the corner meets the floor and tap <b>Mark corner</b>. If furniture hides it, aim at where it would be.</li>
+    <li>Walk around the edge of the room, looking across to the far side. Each corner turns green when it has been filmed, low and high, from 3 different places.</li>
+    <li>Avoid filling the view with plain white wall. Keep some floor, furniture or a door frame in the picture.</li>
+    <li>Do not point straight at windows or lamps.</li>
     <li>Step sideways instead of turning on the spot.</li>
-    <li>Finish where you started. One minute is enough for a first try.</li>
+    <li>Finish where you started. It stops by itself after 5 minutes.</li>
   </ul>
   <button id="go" disabled>Start recording</button>
   <div id="status" role="status"></div>
@@ -57,7 +73,10 @@
 </main>
 
 <div id="overlay">
+  <svg id="marks" aria-hidden="true"></svg>
+  <div id="aim"></div>
   <div id="hint">Starting…</div>
+  <div id="corners"><div id="chips"></div><button id="mark">Mark corner</button><button id="undo" hidden>Undo</button></div>
   <div id="bar"><div id="count"></div><button id="stop">Stop</button></div>
 </div>
 
@@ -67,13 +86,16 @@
 const CRC = new Uint32Array(256).map((_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
 function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
 
-function measure(px, w, h) {   // sharpness = variance of the Laplacian (green channel), plus mean brightness
-  let n = 0, s = 0, s2 = 0, b = 0; const row = w * 4;
+function measure(px, w, h) {   // sharpness = variance of the Laplacian (green channel), mean brightness, burnt-out share, share of the picture with detail
+  let n = 0, s = 0, s2 = 0, b = 0, burnt = 0; const row = w * 4, GX = 8, GY = 16, cn = new Float64Array(GX * GY), c1 = new Float64Array(GX * GY), c2 = new Float64Array(GX * GY);
   for (let y = 3; y < h - 3; y += 3) for (let x = 3; x < w - 3; x += 3) {
     const i = y * row + x * 4 + 1, l = 4 * px[i] - px[i - 4] - px[i + 4] - px[i - row] - px[i + row];
     s += l; s2 += l * l; b += px[i]; n++;
+    if (px[i] >= 250 && px[i - 1] >= 250 && px[i + 1] >= 250) burnt++;
+    const c = (y * GY / h | 0) * GX + (x * GX / w | 0); cn[c]++; c1[c] += px[i]; c2[c] += px[i] * px[i];
   }
-  return { sharp: s2 / n - (s / n) ** 2, bright: b / n };
+  let detail = 0; for (let c = 0; c < cn.length; c++) if (c2[c] / cn[c] - (c1[c] / cn[c]) ** 2 > 64) detail++;   // cell varies by more than 8 levels
+  return { sharp: s2 / n - (s / n) ** 2, bright: b / n, burnt: burnt / n, detail: detail / cn.length };
 }
 
 let best = null, queue = Promise.resolve();
@@ -82,7 +104,7 @@ async function encode(f) {
   c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(f.buf), f.w, f.h), 0, 0);
   const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.93 });
   const crc = crc32(new Uint8Array(await blob.arrayBuffer()));
-  postMessage({ type: 'saved', blob, crc, meta: f.meta, sharp: f.sharp, bright: f.bright, ms: performance.now() - t });
+  postMessage({ type: 'saved', blob, crc, meta: f.meta, sharp: f.sharp, bright: f.bright, burnt: f.burnt, detail: f.detail, ms: performance.now() - t });
 }
 function release() { if (best) { const f = best; best = null; queue = queue.then(() => encode(f)).catch(e => postMessage({ type: 'error', message: e.message })); } }
 onmessage = e => {
@@ -91,24 +113,29 @@ onmessage = e => {
     if (best && best.meta.window !== m.meta.window) release();
     Object.assign(m, measure(new Uint8Array(m.buf), m.w, m.h));
     if (!best || m.sharp > best.sharp) best = m;
-    postMessage({ type: 'measured', bright: m.bright });
+    postMessage({ type: 'measured', bright: m.bright, burnt: m.burnt, detail: m.detail });
   } else if (m.type === 'flush') { release(); queue.then(() => postMessage({ type: 'flushed' })); }
 };
 </script>
 
 <script>
 'use strict';
-const VERSION = 'room-recorder v1';
+const VERSION = 'room-recorder v2';
 const CFG = {
   candidateMs: 110,       // how often a frame is read back for a sharpness check
   windowMs: 350,          // one photo per window at most...
   windowMetres: 0.05,     // ...and only after the phone moved this far
   windowDegrees: 4,       // ...or turned this much
-  maxPhotos: 400, maxSeconds: 180,       // stops by itself here
+  maxPhotos: 400, maxSeconds: 300,       // stops by itself here
   settleMs: 1000,         // steady tracking needed before recording starts
   fastMetres: 0.6, fastDegrees: 45,        // per second: above this, "slow down"
   spinDegrees: 70, spinMetres: 0.20,       // turning on the spot, over spinMs
-  spinMs: 3000, dark: 45
+  spinMs: 3000, dark: 45,
+  burnt: 0.35,            // share of the picture that is pure white: above this, "too bright"
+  detail: 0.25,           // share of the picture with any detail: below this, "mostly blank"
+  cornerViews: 3, cornerDegrees: 7,        // a corner is done after this many views, this far apart as seen from the corner
+  cornerLow: 0.3, cornerHigh: 2.0, cornerTop: 2.4,   // heights checked, and the height the post is drawn to
+  cornerRange: 8          // metres
 };
 const $ = id => document.getElementById(id);
 let rec = null;      // current recording
@@ -118,6 +145,33 @@ function setHint(text, cls) { const h = $('hint'); if (h.textContent !== text) h
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 const angle = (a, b) => 2 * Math.acos(Math.min(1, Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]))) * 180 / Math.PI;
 const r3 = v => Math.round(v * 1000) / 1000;
+
+// ---------------------------------------------------------------- corners
+// A corner is stored as the aiming ray, so its place can be corrected when the floor height becomes better known.
+function place(c, floorY) {
+  const k = (floorY - c.from[1]) / c.dir[1]; c.at = [c.from[0] + c.dir[0] * k, floorY, c.from[2] + c.dir[2] * k];
+}
+function toCamera(m, p) {   // world point to camera axes; m is a column-major camera-to-world matrix
+  const d = [p[0] - m[12], p[1] - m[13], p[2] - m[14]];
+  return [0, 4, 8].map(i => m[i] * d[0] + m[i + 1] * d[1] + m[i + 2] * d[2]);
+}
+function sees(meta, p) {
+  const [x, y, z] = toCamera(meta.cameraToWorld, p); if (z > -0.3) return false;
+  const u = meta.cx + meta.fx * x / -z, v = meta.cy - meta.fy * y / -z, e = 0.03;
+  return u > meta.w * e && u < meta.w * (1 - e) && v > meta.h * e && v < meta.h * (1 - e);
+}
+function addView(c, photo) {
+  const m = photo.meta, cam = m.cameraToWorld, dx = cam[12] - c.at[0], dz = cam[14] - c.at[2], away = Math.hypot(dx, dz);
+  if (away > CFG.cornerRange || away < 0.3 || m.speed > CFG.fastMetres || m.turn > CFG.fastDegrees || photo.burnt > CFG.burnt || photo.bright < CFG.dark) return;
+  const from = Math.atan2(dx, dz) * 180 / Math.PI;
+  for (const part of ['low', 'high']) {
+    if (!sees(m, [c.at[0], c.at[1] + (part === 'low' ? CFG.cornerLow : CFG.cornerHigh), c.at[2]])) continue;
+    if (c[part].every(a => Math.abs((a - from + 540) % 360 - 180) >= CFG.cornerDegrees)) c[part].push(from);
+  }
+}
+function recount(R, c) { place(c, R.floorY); c.low = []; c.high = []; R.photos.forEach(p => addView(c, p)); }
+const viewsOf = c => Math.min(CFG.cornerViews, c.low.length, c.high.length);
+const isDone = c => viewsOf(c) >= CFG.cornerViews;
 
 async function ready() {
   let ok = false;
@@ -181,7 +235,7 @@ async function start() {
   const asked = performance.now(); let session;
   try {
     session = await navigator.xr.requestSession('immersive-ar', {
-      requiredFeatures: ['local', 'camera-access', 'dom-overlay'], optionalFeatures: ['local-floor'], domOverlay: { root: $('overlay') }
+      requiredFeatures: ['local', 'camera-access', 'dom-overlay'], optionalFeatures: ['local-floor', 'hit-test'], domOverlay: { root: $('overlay') }
     });
   } catch (e) {
     $('go').disabled = false;
@@ -191,7 +245,7 @@ async function start() {
     return;
   }
   const R = rec = {
-    session, photos: [], path: [], gaps: [], warnings: { fast: 0, spin: 0, dark: 0 }, errors: [], saved: false,
+    session, photos: [], path: [], gaps: [], corners: [], floorY: null, warnings: { fast: 0, spin: 0, dark: 0, burnt: 0, blank: 0 }, errors: [], saved: false,
     frames: 0, tracked: 0, measured: 0, skippedBusy: 0, inWorker: 0, readMs: [], encodeMs: [], started: new Date().toISOString()
   };
   try { await record(R); }
@@ -208,13 +262,16 @@ async function record(R) {
   let space; R.floorLevel = true;
   try { space = await session.requestReferenceSpace('local-floor'); } catch (e) { R.floorLevel = false; space = await session.requestReferenceSpace('local'); }
 
+  let hits = null; const floorSeen = [];
+  try { hits = await session.requestHitTestSource({ space: await session.requestReferenceSpace('viewer') }); } catch (e) {}
+
   const workerUrl = URL.createObjectURL(new Blob([$('worker-src').textContent], { type: 'text/javascript' }));
   const worker = new Worker(workerUrl);
-  let flushed, bright = 128; const flushDone = new Promise(r => { flushed = r; });
+  let flushed, bright = 128, burnt = 0, detail = 1; const flushDone = new Promise(r => { flushed = r; });
   worker.onmessage = e => {
     const m = e.data;
-    if (m.type === 'measured') { R.inWorker--; R.measured++; bright += (m.bright - bright) * 0.2; }
-    else if (m.type === 'saved') { R.photos.push(m); R.encodeMs.push(m.ms); }
+    if (m.type === 'measured') { R.inWorker--; R.measured++; bright += (m.bright - bright) * 0.2; burnt += (m.burnt - burnt) * 0.2; detail += (m.detail - detail) * 0.2; }
+    else if (m.type === 'saved') { R.photos.push(m); R.encodeMs.push(m.ms); R.corners.forEach(c => addView(c, m)); }
     else if (m.type === 'error') R.errors.push('worker: ' + m.message);
     else if (m.type === 'flushed') flushed();
   };
@@ -227,8 +284,52 @@ async function record(R) {
   session.addEventListener('select', () => {});
   $('overlay').addEventListener('beforexrselect', e => e.preventDefault());
   if (space.addEventListener) space.addEventListener('reset', () => R.errors.push('AR origin was reset at ' + (t0 === null ? 'start' : r3((performance.now() - t0) / 1000) + ' s')));
-  $('stop').onclick = () => session.end();
-  $('overlay').style.display = 'block'; $('count').textContent = ''; setHint('Point at the floor and move slowly', '');
+  let aim = null, stopAsked = -Infinity, note = '', noteUntil = 0;
+  const say = text => { note = text; noteUntil = performance.now() + 2500; };
+  $('stop').onclick = () => {
+    const left = R.corners.filter(c => !isDone(c));
+    if (left.length && performance.now() - stopAsked > 5000) { stopAsked = performance.now(); say('Corner ' + left.map(c => c.n).join(', ') + ' not finished. Tap Stop again to end anyway'); return; }
+    session.end();
+  };
+  $('mark').onclick = () => {
+    if (!aim) { say(t0 === null ? 'Wait until recording starts' : 'Aim the circle at the floor in the corner'); return; }
+    const c = { n: R.corners.length + 1, from: aim.from, dir: aim.dir }; place(c, R.floorY);
+    const same = R.corners.find(o => Math.hypot(o.at[0] - c.at[0], o.at[2] - c.at[2]) < 0.4);
+    if (same) { say('That is already corner ' + same.n); return; }
+    recount(R, c); R.corners.push(c); say('Corner ' + c.n + ' marked'); $('undo').hidden = false; drawChips();
+  };
+  $('undo').onclick = () => { const c = R.corners.pop(); if (c) say('Corner ' + c.n + ' removed'); $('undo').hidden = !R.corners.length; drawChips(); };
+  let chipText = null;
+  function drawChips() {
+    const text = R.corners.map(c => c.n + (isDone(c) ? ' ✓' : '  ' + viewsOf(c) + '/' + CFG.cornerViews)).join('|');
+    if (text === chipText) return; chipText = text;
+    $('chips').replaceChildren(...R.corners.map((c, i) => { const e = document.createElement('span'); e.textContent = text.split('|')[i]; if (isDone(c)) e.className = 'ok'; return e; }));
+  }
+  $('undo').hidden = true; $('marks').replaceChildren(); drawChips();
+
+  const svg = (tag, set) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in set) e.setAttribute(k, set[k]); return e; };
+  function drawPosts(M, P) {      // a post per corner; its lower and upper half turn green separately
+    const W = innerWidth, H = innerHeight, out = [];
+    const screen = p => { const [x, y, z] = toCamera(M, p); return z > -0.2 ? null : [((P[0] * x + P[8] * z) / -z + 1) / 2 * W, (1 - (P[5] * y + P[9] * z) / -z) / 2 * H]; };
+    for (const c of R.corners) {
+      const [a, b, d] = [0, CFG.cornerTop / 2, CFG.cornerTop].map(h => screen([c.at[0], c.at[1] + h, c.at[2]]));
+      if (!a || !b || !d) continue;
+      const colour = part => c[part].length >= CFG.cornerViews ? '#4cd98a' : '#ffb74d';
+      out.push(svg('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: colour('low') }), svg('line', { x1: b[0], y1: b[1], x2: d[0], y2: d[1], stroke: colour('high') }));
+      const label = svg('text', { x: a[0], y: a[1] + 24 }); label.textContent = c.n + (isDone(c) ? ' ✓' : ''); out.push(label);
+    }
+    $('marks').replaceChildren(...out);
+  }
+  function nextStep(M, P) {       // what to do for the first unfinished corner
+    if (!R.corners.length) return 'Good. Aim at a corner and tap Mark corner';
+    const c = R.corners.find(o => !isDone(o)); if (!c) return 'All marked corners done. Mark more, or finish where you started';
+    const [x, , z] = toCamera(M, [c.at[0], M[13], c.at[2]]);
+    if (z > -0.3 || Math.abs(P[0] * x / -z) > 0.9) return 'Good. Corner ' + c.n + ' is to your ' + (x < 0 ? 'left' : 'right');
+    if (c.high.length < CFG.cornerViews && c.high.length < c.low.length) return 'Corner ' + c.n + ': tilt up a little, step sideways';
+    if (c.low.length < c.high.length) return 'Corner ' + c.n + ': tilt down a little, step sideways';
+    return 'Good. Keep corner ' + c.n + ' in view, step sideways';
+  }
+  document.documentElement.className = 'ar'; $('overlay').style.display = 'block'; $('count').textContent = ''; setHint('Point at the floor and move slowly', '');
   const opened = performance.now();
 
   function warn(kind) { if (warned !== kind) { warned = kind; if (kind in R.warnings) R.warnings[kind]++; } }
@@ -242,11 +343,11 @@ async function record(R) {
 
     const pose = frame.getViewerPose(space);
     if (!pose || pose.emulatedPosition) {
-      steadyFrom = null; recent.length = 0;
+      steadyFrom = null; recent.length = 0; aim = null; $('aim').className = 'off'; $('marks').replaceChildren();
       if (t0 !== null) {
         if (gapFrom === null) gapFrom = now;
-        if (now - gapFrom > 250) { setHint('Tracking lost. Hold still, then go back to where you were', 'bad'); warn('lost'); }
-      }
+        if (now - gapFrom > 250 && now > noteUntil) { setHint(detail < CFG.detail ? 'Tracking lost: the view is too plain. Point at the floor or furniture' : 'Tracking lost. Hold still, then go back to where you were', 'bad'); warn('lost'); }
+      } else if (now - opened > 6000) setHint('Still looking. Point at a rug, furniture or a patterned floor and move sideways', 'warn');
       return;
     }
     R.tracked++;
@@ -261,15 +362,32 @@ async function record(R) {
     const t = (now - t0) / 1000;
     if (t > CFG.maxSeconds || win >= CFG.maxPhotos) { R.hitLimit = true; session.end(); return; }
 
+    // floor height: the lowest level surface the phone has found, or the phone's own estimate until then
+    if (hits) for (const h of frame.getHitTestResults(hits)) {
+      const m = h.getPose(space)?.transform.matrix;
+      if (m && m[5] > 0.95 && pos[1] - m[13] > 0.7) { floorSeen.push(m[13]); if (floorSeen.length > 600) floorSeen.splice(0, 100); }
+    }
+    const floorY = floorSeen.length >= 10 ? pct(floorSeen, 0.05) : R.floorLevel ? 0 : R.path.length ? R.path[0][2] - 1.4 : pos[1] - 1.4;
+    if (R.floorY === null || Math.abs(floorY - R.floorY) > 0.03) { R.floorY = floorY; R.corners.forEach(c => recount(R, c)); }
+
+    const eye = pose.views[0], M = eye.transform.matrix, PM = eye.projectionMatrix;
+    const ray = [PM[8] / PM[0], PM[9] / PM[5], -1], len = Math.hypot(...ray), dir = [0, 1, 2].map(i => (M[i] * ray[0] + M[4 + i] * ray[1] + M[8 + i] * ray[2]) / len);
+    const reach = dir[1] < -0.05 ? (R.floorY - M[13]) / dir[1] : Infinity;
+    aim = reach > 0.3 && reach < CFG.cornerRange ? { from: [M[12], M[13], M[14]], dir } : null;
+    $('aim').className = aim ? '' : 'off'; drawPosts(M, PM); drawChips();
+
     // guidance
     recent.push({ now, pos, rot }); while (now - recent[0].now > CFG.spinMs) recent.shift();
     const ago = recent.find(r => now - r.now <= 350), dt = (now - ago.now) / 1000;
     const speed = dt > 0.15 ? dist(pos, ago.pos) / dt : 0, turn = dt > 0.15 ? angle(rot, ago.rot) / dt : 0;
     const old = recent[0], spinning = angle(rot, old.rot) > CFG.spinDegrees && dist(pos, old.pos) < CFG.spinMetres;
-    if (speed > CFG.fastMetres || turn > CFG.fastDegrees) { setHint('Slow down', 'warn'); warn('fast'); }
+    if (now < noteUntil) setHint(note, '');
+    else if (speed > CFG.fastMetres || turn > CFG.fastDegrees) { setHint('Slow down', 'warn'); warn('fast'); }
     else if (spinning) { setHint('Step sideways, do not turn on the spot', 'warn'); warn('spin'); }
     else if (bright < CFG.dark) { setHint('Too dark. Turn on more light', 'warn'); warn('dark'); }
-    else { setHint('Good. Keep going', 'good'); warn(''); }
+    else if (burnt > CFG.burnt) { setHint('Too bright. Turn away from the window or lamp', 'warn'); warn('burnt'); }
+    else if (detail < CFG.detail) { setHint('Mostly plain wall. Get some floor, furniture or a door in view', 'warn'); warn('blank'); }
+    else { setHint(nextStep(M, PM), 'good'); warn(''); }
     $('count').textContent = R.photos.length + ' photos · ' + Math.floor(t) + ' s';
     if (!R.path.length || t - R.path[R.path.length - 1][0] >= 0.1) R.path.push([r3(t), ...pos.map(r3), ...rot.map(v => +v.toFixed(5))]);
 
@@ -292,7 +410,7 @@ async function record(R) {
     const ended = performance.now();
     if (gapFrom !== null) R.gaps.push({ at: r3((gapFrom - t0) / 1000), seconds: r3((ended - gapFrom) / 1000), untilEnd: true });
     R.seconds = t0 === null ? 0 : r3((ended - t0) / 1000);
-    $('overlay').style.display = 'none'; $('status').textContent = 'Finishing the last photos…';
+    document.documentElement.className = ''; $('overlay').style.display = 'none'; $('status').textContent = 'Finishing the last photos…';
     const until = ended + 3000;
     while (reader.poll(deliver) && performance.now() < until) await new Promise(r => setTimeout(r, 20));
     worker.postMessage({ type: 'flush' });
@@ -307,6 +425,8 @@ async function record(R) {
 const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
 const pct = (a, q) => a.length ? [...a].sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(a.length * q))] : null;
 
+const share = (a, q) => a.length ? +pct(a, q).toFixed(2) : null;
+
 function finish(R) {
   R.photos.sort((a, b) => a.meta.window - b.meta.window);
   R.photos.forEach((p, i) => { p.name = 'frame_' + String(i + 1).padStart(5, '0') + '.jpg'; });
@@ -318,7 +438,10 @@ function finish(R) {
     walkedMetres: +walked.toFixed(2), floorLevel: R.floorLevel, trackingGaps: R.gaps, warnings: R.warnings,
     arFrames: R.frames, trackedFrames: R.tracked, checked: R.measured, skippedBusy: R.skippedBusy,
     readMs: { mean: Math.round(mean(R.readMs)), p95: Math.round(pct(R.readMs, 0.95)) }, encodeMs: { mean: Math.round(mean(R.encodeMs)), p95: Math.round(pct(R.encodeMs, 0.95)) },
-    sharpness: { p10: Math.round(pct(sharp, 0.1)), median: Math.round(pct(sharp, 0.5)), p90: Math.round(pct(sharp, 0.9)) }, errors: R.errors
+    sharpness: { p10: Math.round(pct(sharp, 0.1)), median: Math.round(pct(sharp, 0.5)), p90: Math.round(pct(sharp, 0.9)) }, 
+    detail: { p10: share(R.photos.map(p => p.detail), 0.1), median: share(R.photos.map(p => p.detail), 0.5) }, burnt: { median: share(R.photos.map(p => p.burnt), 0.5), p90: share(R.photos.map(p => p.burnt), 0.9) },
+    brightness: { p10: Math.round(pct(R.photos.map(p => p.bright), 0.1)), median: Math.round(pct(R.photos.map(p => p.bright), 0.5)) },
+    floorY: R.floorY === null ? null : r3(R.floorY), corners: R.corners.map(c => ({ n: c.n, at: c.at.map(r3), lowViews: c.low.length, highViews: c.high.length, done: isDone(c) })), errors: R.errors
   };
   $('go').disabled = false; $('go').textContent = 'Record again'; $('done').hidden = false;
   $('out').value = JSON.stringify(R.report, null, 1);
@@ -326,6 +449,7 @@ function finish(R) {
   $('status').textContent = n ? '' : 'No photos were saved. Copy the report below and send it back.';
   $('summary').textContent = R.startupSeconds === undefined ? 'The phone never found its position, so recording did not start. Try again with more light, pointing at a floor or wall with some pattern on it.' : n + ' photos in ' + Math.round(R.seconds) + ' s, ' + R.report.walkedMetres + ' m walked, ' + R.report.megabytes + ' MB. '
     + (lost ? 'Tracking was lost for ' + lost.toFixed(1) + ' s in total. ' : 'Tracking was never lost. ')
+    + (R.corners.length ? R.corners.filter(isDone).length + ' of ' + R.corners.length + ' marked corners done. ' : 'No corners were marked. ')
     + (n < 40 ? 'That is few photos for a room: walk a longer path next time.' : '');
   $('save').disabled = !n;
   const box = $('thumbs'); box.querySelectorAll('img').forEach(i => URL.revokeObjectURL(i.src)); box.textContent = '';
@@ -356,7 +480,7 @@ function save() {
   const R = rec, data = {
     format: 'room-capture', version: 1, report: R.report, config: CFG,
     conventions: 'Metres, +Y up. cameraToWorld is a column-major 4x4 matrix; the camera looks along its -Z axis with +Y up (OpenGL/WebXR). fx, fy, cx, cy are in pixels from the top-left corner. t is seconds from the start.',
-    photos: R.photos.map(p => ({ file: p.name, ...p.meta, sharpness: Math.round(p.sharp), brightness: Math.round(p.bright) })),
+    photos: R.photos.map(p => ({ file: p.name, ...p.meta, sharpness: Math.round(p.sharp), brightness: Math.round(p.bright), burnt: +p.burnt.toFixed(3), detail: +p.detail.toFixed(3) })),
     pathColumns: ['t', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'], path: R.path
   };
   const json = new TextEncoder().encode(JSON.stringify(data));
