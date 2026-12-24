@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AR capture check</title>
+<style>
+  :root { --bg:#f6f5f1; --ink:#1c1b19; --muted:#6b6962; --line:#dcd9d0; --ok:#1d7a4c; --warn:#a86a00; --bad:#b3372f; --card:#fff; --accent:#1f4fd8; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#151412; --ink:#f0eee8; --muted:#a09d94; --line:#34322d; --ok:#5fcf95; --warn:#e6b450; --bad:#f0766c; --card:#1e1d1a; --accent:#8fb0ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:20px 16px 48px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  p.lead { color:var(--muted); margin:0 0 20px; }
+  h2 { font-size:0.8rem; letter-spacing:0.06em; text-transform:uppercase; color:var(--muted); margin:28px 0 8px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:4px 14px; }
+  .row { display:flex; gap:12px; justify-content:space-between; align-items:baseline; padding:10px 0; border-bottom:1px solid var(--line); }
+  .row:last-child { border-bottom:0; }
+  .row .k { flex:1 1 55%; }
+  .row .v { flex:1 1 45%; text-align:right; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); } .na { color:var(--muted); }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:14px 18px; background:var(--accent); color:#fff; width:100%; margin-top:16px; }
+  @media (prefers-color-scheme: dark) { button { color:#10131c; } }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--line); }
+  button:disabled { opacity:0.5; }
+  #status { margin-top:12px; color:var(--muted); min-height:1.4em; }
+  textarea { width:100%; height:180px; margin-top:12px; font:12px/1.4 ui-monospace, Menlo, Consolas, monospace; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:10px; }
+  #thumb { display:none; max-width:100%; border-radius:10px; margin-top:12px; border:1px solid var(--line); }
+  /* Shown on top of the camera view while the AR session runs */
+  #overlay { display:none; position:fixed; inset:0; pointer-events:none; color:#fff; text-shadow:0 1px 4px #000; }
+  #overlay .box { position:absolute; left:16px; right:16px; bottom:32px; background:rgba(0,0,0,0.55); border-radius:12px; padding:14px 16px; font-size:1.05rem; }
+  #overlay .count { font-size:2rem; font-weight:700; }
+</style>
+</head>
+<body>
+<main>
+  <h1>AR capture check</h1>
+  <p class="lead">Checks what this phone's browser can give the room-scanning pipeline. Takes about 15 seconds. Nothing is uploaded.</p>
+
+  <h2>Before starting</h2>
+  <div class="card" id="pre"></div>
+
+  <button id="go" disabled>Start AR test</button>
+  <div id="status"></div>
+
+  <h2>AR session results</h2>
+  <div class="card" id="post"><div class="row"><div class="k na">Not run yet</div></div></div>
+  <img id="thumb" alt="Camera frame read back from the AR session">
+
+  <h2>Results to send back</h2>
+  <textarea id="out" readonly></textarea>
+  <button id="copy" class="secondary">Copy results</button>
+</main>
+
+<div id="overlay"><div class="box"><div class="count" id="count"></div><div id="hint">Point at the floor and walk slowly sideways.</div></div></div>
+
+<script>
+'use strict';
+const TEST_SECONDS = 12;
+const R = { page: 'ar-capture-test v1', when: new Date().toISOString(), pre: {}, session: null, errors: [] };
+const $ = id => document.getElementById(id);
+
+function row(parent, label, value, cls) {
+  const r = document.createElement('div'); r.className = 'row';
+  const k = document.createElement('div'); k.className = 'k'; k.textContent = label;
+  const v = document.createElement('div'); v.className = 'v ' + (cls || ''); v.textContent = value;
+  r.append(k, v); parent.append(r);
+}
+function yn(parent, label, ok, detail) {
+  row(parent, label, (ok ? 'Yes' : 'No') + (detail ? ' (' + detail + ')' : ''), ok ? 'ok' : 'bad');
+}
+function note(err, where) { R.errors.push(where + ': ' + (err && err.message ? err.message : String(err))); }
+function publish() { $('out').value = JSON.stringify(R, null, 1); }
+
+// ---------------------------------------------------------------- checks that need no AR session
+async function preChecks() {
+  const el = $('pre'); el.textContent = '';
+  const p = R.pre;
+  p.userAgent = navigator.userAgent;
+  p.secureContext = window.isSecureContext;
+  p.inFrame = window.self !== window.top;
+  yn(el, 'Secure page (https)', p.secureContext);
+  row(el, 'Opened inside another page', p.inFrame ? 'Yes' : 'No', p.inFrame ? 'warn' : 'ok');
+
+  try {
+    const pol = document.permissionsPolicy || document.featurePolicy;
+    if (pol && pol.allowsFeature) {
+      p.policy = { xr: pol.allowsFeature('xr-spatial-tracking'), camera: pol.allowsFeature('camera') };
+      yn(el, 'AR allowed by this page', p.policy.xr);
+      yn(el, 'Camera allowed by this page', p.policy.camera);
+    }
+  } catch (e) { note(e, 'policy'); }
+
+  p.webxr = 'xr' in navigator;
+  yn(el, 'WebXR in this browser', p.webxr);
+  p.immersiveAr = false;
+  if (p.webxr) {
+    try { p.immersiveAr = await navigator.xr.isSessionSupported('immersive-ar'); }
+    catch (e) { note(e, 'isSessionSupported'); }
+  }
+  yn(el, 'AR session supported (ARCore)', p.immersiveAr);
+
+  p.motionSensors = 'DeviceMotionEvent' in window;
+  yn(el, 'Motion sensors (gyro)', p.motionSensors);
+
+  // Normal (non-AR) camera, for the fallback of filming plain video
+  try {
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    p.cameras = devs.length;
+    row(el, 'Cameras the browser sees', String(devs.length), devs.length ? 'ok' : 'bad');
+  } catch (e) { note(e, 'enumerateDevices'); }
+
+  $('go').disabled = !p.immersiveAr;
+  if (!p.immersiveAr) {
+    $('status').textContent = p.inFrame
+      ? 'AR is not available here, most likely because this page is shown inside another page. It needs to be opened directly.'
+      : 'AR is not available in this browser. Use Chrome on the Android phone, with Google Play Services for AR installed.';
+  }
+  publish();
+}
+
+// ---------------------------------------------------------------- the AR session test
+const WANTED = ['local-floor', 'hit-test', 'plane-detection', 'depth-sensing', 'camera-access', 'dom-overlay', 'anchors', 'light-estimation', 'mesh-detection'];
+
+async function runAr() {
+  $('go').disabled = true;
+  $('status').textContent = 'Starting AR. Allow camera access if asked.';
+  const S = R.session = { requested: WANTED, enabled: null, frames: 0, trackedFrames: 0, emulatedFrames: 0 };
+  let session;
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local'],
+      optionalFeatures: WANTED,
+      domOverlay: { root: $('overlay') },
+      depthSensing: { usagePreference: ['cpu-optimized', 'gpu-optimized'], dataFormatPreference: ['luminance-alpha', 'float32'] }
+    });
+  } catch (e) {
+    note(e, 'requestSession');
+    $('status').textContent = 'Could not start AR: ' + e.message;
+    $('go').disabled = false; publish(); return;
+  }
+
+  $('overlay').style.display = 'block';
+  try { S.enabled = session.enabledFeatures ? Array.from(session.enabledFeatures) : null; } catch (e) { note(e, 'enabledFeatures'); }
+  try { S.depthUsage = session.depthUsage; S.depthFormat = session.depthDataFormat; } catch (e) { /* depth not granted */ }
+  try { S.overlayType = session.domOverlayState ? session.domOverlayState.type : null; } catch (e) {}
+
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl2', { xrCompatible: true, alpha: true }) || canvas.getContext('webgl', { xrCompatible: true, alpha: true });
+  S.webgl = gl ? (gl instanceof WebGL2RenderingContext ? 'webgl2' : 'webgl1') : 'none';
+  let binding = null;
+  try {
+    await gl.makeXRCompatible();
+    session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+    if (window.XRWebGLBinding) binding = new XRWebGLBinding(session, gl);
+  } catch (e) { note(e, 'gl setup'); }
+
+  let refSpace, floorSpace = false, hitSource = null;
+  try { refSpace = await session.requestReferenceSpace('local-floor'); floorSpace = true; }
+  catch (e) { refSpace = await session.requestReferenceSpace('local'); }
+  S.floorLevelSpace = floorSpace;
+  try {
+    const viewer = await session.requestReferenceSpace('viewer');
+    hitSource = await session.requestHitTestSource({ space: viewer });
+  } catch (e) { note(e, 'hit-test'); }
+
+  const t0 = performance.now();
+  let last = null, pathLen = 0, minPos = [1e9, 1e9, 1e9], maxPos = [-1e9, -1e9, -1e9];
+  let hitFrames = 0, maxPlanes = 0, maxMeshes = 0, lastHitDist = null;
+  const cam = { seen: false, width: 0, height: 0, textureFrames: 0, readback: null };
+  const depth = { frames: 0, width: 0, height: 0, centreMetres: [] };
+  let grabbed = false;
+
+  function onFrame(time, frame) {
+    const elapsed = (performance.now() - t0) / 1000;
+    $('count').textContent = Math.max(0, Math.ceil(TEST_SECONDS - elapsed)) + ' s';
+    if (elapsed >= TEST_SECONDS) { session.end(); return; }
+    session.requestAnimationFrame(onFrame);
+    S.frames++;
+
+    const layer = session.renderState.baseLayer;
+    if (layer) { gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+
+    const pose = frame.getViewerPose(refSpace);
+    if (!pose) return;
+    S.trackedFrames++;
+    if (pose.emulatedPosition) S.emulatedFrames++;
+    const t = pose.transform.position, here = [t.x, t.y, t.z];
+    if (last) pathLen += Math.hypot(here[0] - last[0], here[1] - last[1], here[2] - last[2]);
+    last = here;
+    for (let i = 0; i < 3; i++) { minPos[i] = Math.min(minPos[i], here[i]); maxPos[i] = Math.max(maxPos[i], here[i]); }
+
+    try { if (frame.detectedPlanes) maxPlanes = Math.max(maxPlanes, frame.detectedPlanes.size); } catch (e) {}
+    try { if (frame.detectedMeshes) maxMeshes = Math.max(maxMeshes, frame.detectedMeshes.size); } catch (e) {}
+    if (hitSource) {
+      try {
+        const hits = frame.getHitTestResults(hitSource);
+        if (hits.length) {
+          hitFrames++;
+          const hp = hits[0].getPose(refSpace);
+          if (hp) lastHitDist = Math.hypot(hp.transform.position.x - here[0], hp.transform.position.y - here[1], hp.transform.position.z - here[2]);
+        }
+      } catch (e) {}
+    }
+
+    for (const view of pose.views) {
+      // camera image
+      if (view.camera) {
+        cam.seen = true; cam.width = view.camera.width; cam.height = view.camera.height;
+        if (binding && binding.getCameraImage) {
+          try {
+            const tex = binding.getCameraImage(view.camera);
+            if (tex) {
+              cam.textureFrames++;
+              if (!grabbed && elapsed > TEST_SECONDS * 0.6) { grabbed = true; cam.readback = readCameraTexture(gl, tex, cam.width, cam.height); }
+            }
+          } catch (e) { if (!cam.error) { cam.error = e.message; } }
+        }
+      }
+      // depth
+      try {
+        let d = null;
+        if (S.depthUsage === 'cpu-optimized' && frame.getDepthInformation) d = frame.getDepthInformation(view);
+        else if (S.depthUsage === 'gpu-optimized' && binding && binding.getDepthInformation) d = binding.getDepthInformation(view);
+        if (d) {
+          depth.frames++; depth.width = d.width; depth.height = d.height;
+          if (d.getDepthInMeters && depth.centreMetres.length < 5 && S.frames % 30 === 0) depth.centreMetres.push(+d.getDepthInMeters(0.5, 0.5).toFixed(2));
+        }
+      } catch (e) { if (!depth.error) depth.error = e.message; }
+    }
+    if (layer) gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  }
+
+  session.addEventListener('end', () => {
+    $('overlay').style.display = 'none';
+    const secs = (performance.now() - t0) / 1000;
+    S.seconds = +secs.toFixed(1);
+    S.framesPerSecond = +(S.frames / secs).toFixed(1);
+    S.pathMetres = +pathLen.toFixed(2);
+    S.movedBoxMetres = S.trackedFrames ? maxPos.map((m, i) => +(m - minPos[i]).toFixed(2)) : null;
+    S.cameraHeightMetres = floorSpace && last ? +last[1].toFixed(2) : null;
+    S.hitTest = { frames: hitFrames, lastDistanceMetres: lastHitDist === null ? null : +lastHitDist.toFixed(2) };
+    S.planesMax = maxPlanes; S.meshesMax = maxMeshes;
+    S.camera = cam; S.depth = depth;
+    showResults(S);
+    $('status').textContent = 'Done. Copy the results below and send them back.';
+    $('go').disabled = false; $('go').textContent = 'Run again';
+    publish();
+  });
+  session.requestAnimationFrame(onFrame);
+}
+
+// Draws the AR camera texture into our own buffer and reads it back, to prove frames can be saved.
+function readCameraTexture(gl, tex, w, h) {
+  const out = { ok: false };
+  try {
+    // keep the copy small: enough to prove it works and show a picture
+    const scale = Math.min(1, 480 / Math.max(w, h)), cw = Math.max(2, Math.round(w * scale)), ch = Math.max(2, Math.round(h * scale));
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, 'attribute vec2 p; varying vec2 uv; void main(){ uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }'); gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, 'precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor = texture2D(t, uv); }'); gl.compileShader(fs);
+    const prog = gl.createProgram(); gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('shader: ' + gl.getProgramInfoLog(prog));
+    const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const target = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, target);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cw, ch, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('framebuffer incomplete');
+    gl.viewport(0, 0, cw, ch); gl.useProgram(prog);
+    const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(gl.getUniformLocation(prog, 't'), 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    const px = new Uint8Array(cw * ch * 4); gl.readPixels(0, 0, cw, ch, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    gl.bindTexture(gl.TEXTURE_2D, null); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fb); gl.deleteTexture(target); gl.deleteBuffer(buf); gl.deleteProgram(prog);
+
+    let sum = 0, mn = 255, mx = 0;
+    for (let i = 0; i < px.length; i += 16) { const v = (px[i] + px[i + 1] + px[i + 2]) / 3; sum += v; if (v < mn) mn = v; if (v > mx) mx = v; }
+    out.copyWidth = cw; out.copyHeight = ch;
+    out.meanBrightness = +(sum / (px.length / 16)).toFixed(1);
+    out.contrast = +(mx - mn).toFixed(0);
+    out.ok = out.contrast > 8;   // an all-black or flat frame means the read did not really work
+
+    // picture for the page (flip rows: GL reads bottom-up)
+    const c2 = document.createElement('canvas'); c2.width = cw; c2.height = ch;
+    const ctx = c2.getContext('2d'), img = ctx.createImageData(cw, ch);
+    for (let y = 0; y < ch; y++) img.data.set(px.subarray((ch - 1 - y) * cw * 4, (ch - y) * cw * 4), y * cw * 4);
+    ctx.putImageData(img, 0, 0);
+    $('thumb').src = c2.toDataURL('image/jpeg', 0.8); $('thumb').style.display = 'block';
+  } catch (e) { out.error = e.message; }
+  return out;
+}
+
+function showResults(S) {
+  const el = $('post'); el.textContent = '';
+  const has = f => S.enabled ? S.enabled.includes(f) : null;
+  const tracked = S.frames ? S.trackedFrames / S.frames : 0;
+  row(el, 'Position tracking', Math.round(tracked * 100) + '% of frames', tracked > 0.9 ? 'ok' : tracked > 0.5 ? 'warn' : 'bad');
+  row(el, 'Distance the phone moved', S.pathMetres + ' m', S.pathMetres > 0.3 ? 'ok' : 'warn');
+  if (S.cameraHeightMetres !== null) row(el, 'Phone height above floor', S.cameraHeightMetres + ' m', 'ok');
+  row(el, 'Frame rate', S.framesPerSecond + ' per second', S.framesPerSecond > 20 ? 'ok' : 'warn');
+
+  const c = S.camera;
+  if (c.seen) row(el, 'Camera frames in AR', c.width + ' x ' + c.height + ' px', Math.max(c.width, c.height) >= 1600 ? 'ok' : 'warn');
+  else row(el, 'Camera frames in AR', 'Not available', 'bad');
+  if (c.seen) row(el, 'Frames can be saved', c.readback && c.readback.ok ? 'Yes' : 'No' + (c.readback && c.readback.error ? ' (' + c.readback.error + ')' : c.error ? ' (' + c.error + ')' : ''), c.readback && c.readback.ok ? 'ok' : 'bad');
+
+  const d = S.depth;
+  if (d.frames) row(el, 'Depth map', d.width + ' x ' + d.height + (d.centreMetres.length ? ', centre ' + d.centreMetres[d.centreMetres.length - 1] + ' m' : ''), 'ok');
+  else row(el, 'Depth map', 'Not available', 'warn');
+
+  row(el, 'Surface hits (floor, walls)', S.hitTest.frames ? 'Yes, ' + S.hitTest.frames + ' frames' : 'None', S.hitTest.frames ? 'ok' : 'warn');
+  row(el, 'Flat surfaces detected', S.planesMax ? String(S.planesMax) : (has('plane-detection') ? '0 found' : 'Not available'), S.planesMax ? 'ok' : 'na');
+  row(el, 'On-screen guidance during AR', has('dom-overlay') === false ? 'Not available' : (S.overlayType || 'Yes'), has('dom-overlay') === false ? 'bad' : 'ok');
+}
+
+$('go').addEventListener('click', runAr);
+$('copy').addEventListener('click', async () => {
+  const ta = $('out');
+  try { await navigator.clipboard.writeText(ta.value); $('copy').textContent = 'Copied'; }
+  catch (e) { ta.focus(); ta.select(); try { document.execCommand('copy'); $('copy').textContent = 'Copied'; } catch (e2) { $('copy').textContent = 'Select the text above and copy it'; } }
+  setTimeout(() => { $('copy').textContent = 'Copy results'; }, 2500);
+});
+preChecks();
+</script>
+</body>
+</html>
