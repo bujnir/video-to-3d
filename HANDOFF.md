@@ -10,30 +10,36 @@ Nir wants to map a room and build 3D models from phone video. He wants **guided 
 app tells him, while filming, whether he has covered the room well enough for the pipeline to run.
 
 Phone: Sony Xperia 5 IV (Android, no LiDAR). It is on Google's ARCore supported list. Depth API support
-on this model is not confirmed.
+on this model is confirmed working (see the test result below).
 
 ## Where things stand
 
-- `capture-test/index.html` ("AR capture check", ar-capture-test v1) is a single self-contained WebXR test page.
-  It runs a 12-second `immersive-ar` session and reports: position tracking, distance moved, camera
-  frame size and whether frames can be read back, depth, hit-test, plane detection, DOM overlay.
-  Results appear as JSON with a Copy button.
-- The page was **syntax-checked only**. It has never run on a real device.
-- It is in the repo at `capture-test/index.html` but **not hosted anywhere yet**. It must be opened directly over https
-  (WebXR does not work inside a sandboxed frame, so a claude.ai artifact cannot run it).
+- `capture-test/index.html` ("AR capture check", ar-capture-test v2) is a single self-contained WebXR test page.
+  If AR does not start it retries simpler setups and reports why.
+- Hosted with GitHub Pages: https://bujnir.github.io/video-to-3d/capture-test/
+  Pages serves the `gh-pages` branch, which holds only the capture pages. Changes on `main` do not appear
+  there until they are copied to that branch.
+- **It ran on the Xperia 5 IV on 2026-12-24 (Chrome 159). WebXR is good enough for guided filming:**
+
+  | Check | Result |
+  | --- | --- |
+  | Camera frames in AR | 823 x 1920 px, readable (only a 206 x 480 copy was read back) |
+  | Movement | 3.02 m path in metres, floor-level space, phone height 1.63 m |
+  | Tracking | 215 of 338 frames had a pose; when the gaps happened was not recorded |
+  | Depth | 160 x 90, on 213 frames |
+  | Hit-test / planes / DOM overlay | 201 frames / 2 planes / yes |
+
+- Gotcha: the first tries failed within 15 ms with "The specified session configuration is not supported".
+  Chrome uses that text for every failure, including a denied permission. It worked after going through Chrome's
+  Site settings > Augmented reality and a force stop of Chrome (which of the two fixed it is not known).
 
 ## Next steps
 
-1. Host `capture-test/index.html` over https
-   (GitHub Pages on the public repo, or a bujanover.com subdomain as was done for ktav).
-   Hosting is not yet decided by Nir.
-2. Nir opens it in Chrome on the Xperia, runs the test, and pastes the JSON back.
-3. Decide the design from that result:
-   - Camera frames readable at good resolution (long side 1600 px or more) and tracking solid:
-     build the guided capture as a WebXR page in the Flask app (`app/server.py`), with a floor-plan
-     coverage view, "slow down" and "tracking lost" warnings, and a saved camera path.
-   - Frames too small or unreadable: use the AR session for guidance only and record normal video
-     on a second pass, or move to a native ARCore app (Kotlin).
+1. Recording prototype (WebXR page): save full-size frames and the camera path while filming, with
+   "slow down" and "tracking lost" warnings. Output is a .zip of photos that `app/pipeline.py` already accepts.
+2. Film one room with it and run the .zip through the pipeline. Check frame sharpness and whether COLMAP places the frames.
+3. If the 3D result is good, add the floor-plan coverage view and build it into the Flask app (`app/server.py`).
+   If not, use the AR session for guidance only and film normal video on a second pass, or go native (ARCore, Kotlin).
 4. Feed the saved camera path into the pipeline for scale, gravity and COLMAP pose priors
    (this also covers item 1 of the review list below).
 
@@ -53,8 +59,3 @@ on this model is not confirmed.
 6. **Repo hygiene.** 142 MB of committed outputs; unpinned `requirements.txt` whose comment points to
    a missing `job3.sh` (the file is `train_job.sh`); README links `../context/PROJECT_CONTEXT.md`
    outside the repo; no tests or CI.
-
-## Prompt to start the Claude Code session
-
-> Read HANDOFF.md and brain memories 353 and 354 in projects.vid_to_3d. Set up https hosting for
-> capture-test/index.html and tell me the URL to open on my Xperia 5 IV.

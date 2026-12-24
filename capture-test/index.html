@@ -59,7 +59,7 @@
 <script>
 'use strict';
 const TEST_SECONDS = 12;
-const R = { page: 'ar-capture-test v1', when: new Date().toISOString(), pre: {}, session: null, errors: [] };
+const R = { page: 'ar-capture-test v2', when: new Date().toISOString(), pre: {}, session: null, errors: [] };
 const $ = id => document.getElementById(id);
 
 function row(parent, label, value, cls) {
@@ -100,7 +100,7 @@ async function preChecks() {
     try { p.immersiveAr = await navigator.xr.isSessionSupported('immersive-ar'); }
     catch (e) { note(e, 'isSessionSupported'); }
   }
-  yn(el, 'AR session supported (ARCore)', p.immersiveAr);
+  yn(el, 'Phone model supports AR', p.immersiveAr);
 
   p.motionSensors = 'DeviceMotionEvent' in window;
   yn(el, 'Motion sensors (gyro)', p.motionSensors);
@@ -124,23 +124,81 @@ async function preChecks() {
 // ---------------------------------------------------------------- the AR session test
 const WANTED = ['local-floor', 'hit-test', 'plane-detection', 'depth-sensing', 'camera-access', 'dom-overlay', 'anchors', 'light-estimation', 'mesh-detection'];
 
+// Tried in order. Chrome gives the same error text for every failure, so simpler setups help find the cause.
+const DEPTH = { usagePreference: ['cpu-optimized', 'gpu-optimized'], dataFormatPreference: ['luminance-alpha', 'float32'] };
+const SETUPS = [
+  { name: 'everything', features: WANTED },
+  { name: 'no depth', features: WANTED.filter(f => f !== 'depth-sensing') },
+  { name: 'no camera frames', features: ['local-floor', 'hit-test', 'plane-detection', 'depth-sensing', 'dom-overlay'] },
+  { name: 'basic', features: ['local-floor', 'hit-test', 'dom-overlay'] },
+  { name: 'bare', features: [] }
+];
+let nextSetup = 0;
+
+function sessionOptions(setup) {
+  const o = { requiredFeatures: ['local'], optionalFeatures: setup.features };
+  if (setup.features.includes('dom-overlay')) o.domOverlay = { root: $('overlay') };
+  if (setup.features.includes('depth-sensing')) o.depthSensing = DEPTH;
+  return o;
+}
+
+async function permissionState(name) {
+  try { return (await navigator.permissions.query({ name })).state; } catch (e) { return 'unknown'; }
+}
+
+// Runs only after every setup failed: is it the camera permission, or AR itself?
+async function diagnose() {
+  const d = R.diagnosis = { cameraPermission: await permissionState('camera'), arPermission: await permissionState('xr-spatial-tracking') };
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    stream.getTracks().forEach(t => t.stop());
+    d.plainCamera = 'works';
+  } catch (e) { d.plainCamera = e.name + ': ' + e.message; }
+  if (d.plainCamera.startsWith('NotAllowedError')) {
+    return 'Chrome is not allowed to use the camera. Allow it in the site settings (icon left of the address) and in Android Settings > Apps > Chrome > Permissions, then reload this page.';
+  }
+  if (d.arPermission === 'denied') {
+    return 'AR is blocked for this site. Tap the icon left of the address, open Permissions, allow it, then reload this page.';
+  }
+  return 'The camera works, but AR did not start. Install or update "Google Play Services for AR" in the Play Store, close Chrome fully, and try again.';
+}
+
+async function openSession() {
+  R.attempts = R.attempts || [];
+  while (nextSetup < SETUPS.length) {
+    const setup = SETUPS[nextSetup], started = performance.now();
+    $('status').textContent = 'Starting AR (try ' + (nextSetup + 1) + ' of ' + SETUPS.length + ': ' + setup.name + '). Allow anything Chrome asks for.';
+    try {
+      const session = await navigator.xr.requestSession('immersive-ar', sessionOptions(setup));
+      R.attempts.push({ setup: setup.name, ok: true });
+      return { session, setup };
+    } catch (e) {
+      const needsTap = e.name === 'SecurityError' && nextSetup > 0;
+      R.attempts.push({ setup: setup.name, ok: false, error: e.name + ': ' + e.message, ms: Math.round(performance.now() - started) });
+      if (needsTap) {
+        // Chrome only starts AR shortly after a tap; carry on from this setup on the next one
+        $('status').textContent = 'That setup did not start. Tap the button to try a simpler one.';
+        $('go').textContent = 'Try simpler setup (' + (nextSetup + 1) + ' of ' + SETUPS.length + ')';
+        return null;
+      }
+      nextSetup++;
+    }
+  }
+  nextSetup = 0;
+  $('go').textContent = 'Start AR test';
+  $('status').textContent = 'AR did not start. Checking why...';
+  $('status').textContent = await diagnose() + ' Then copy the results below and send them back.';
+  return null;
+}
+
 async function runAr() {
   $('go').disabled = true;
-  $('status').textContent = 'Starting AR. Allow camera access if asked.';
-  const S = R.session = { requested: WANTED, enabled: null, frames: 0, trackedFrames: 0, emulatedFrames: 0 };
-  let session;
-  try {
-    session = await navigator.xr.requestSession('immersive-ar', {
-      requiredFeatures: ['local'],
-      optionalFeatures: WANTED,
-      domOverlay: { root: $('overlay') },
-      depthSensing: { usagePreference: ['cpu-optimized', 'gpu-optimized'], dataFormatPreference: ['luminance-alpha', 'float32'] }
-    });
-  } catch (e) {
-    note(e, 'requestSession');
-    $('status').textContent = 'Could not start AR: ' + e.message;
-    $('go').disabled = false; publish(); return;
-  }
+  R.session = null;
+  if (nextSetup === 0) { R.attempts = []; delete R.diagnosis; }
+  const opened = await openSession();
+  if (!opened) { $('go').disabled = false; publish(); return; }
+  const session = opened.session;
+  const S = R.session = { setup: opened.setup.name, requested: opened.setup.features, enabled: null, frames: 0, trackedFrames: 0, emulatedFrames: 0 };
 
   $('overlay').style.display = 'block';
   try { S.enabled = session.enabledFeatures ? Array.from(session.enabledFeatures) : null; } catch (e) { note(e, 'enabledFeatures'); }
