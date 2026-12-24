@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Room recorder</title>
+<style>
+  :root { --bg:#f6f5f1; --ink:#1c1b19; --muted:#6b6962; --line:#dcd9d0; --card:#fff; --accent:#1f4fd8; --on:#fff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#151412; --ink:#f0eee8; --muted:#a09d94; --line:#34322d; --card:#1e1d1a; --accent:#8fb0ff; --on:#10131c; }
+  }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:20px 16px 48px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  h2 { font-size:1.05rem; margin:28px 0 8px; }
+  .muted { color:var(--muted); }
+  ul { padding-left:1.2em; } li { margin:6px 0; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:14px 18px; background:var(--accent); color:var(--on); width:100%; margin-top:12px; }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--line); }
+  button:disabled { opacity:.5; }
+  #status { margin-top:12px; min-height:1.4em; }
+  textarea { width:100%; height:170px; margin-top:12px; font:12px/1.4 ui-monospace, Consolas, monospace; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:10px; }
+  #thumbs { display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; margin-top:12px; }
+  #thumbs img { width:100%; border-radius:6px; display:block; }
+  /* On top of the camera view during AR */
+  #overlay { display:none; position:fixed; inset:0; color:#fff; pointer-events:none; }
+  #hint { position:absolute; left:12px; right:12px; top:48px; border-radius:12px; padding:14px 16px; font-size:1.25rem; font-weight:600; text-align:center; background:rgba(0,0,0,.6); }
+  #hint.bad { background:#b3261e; } #hint.warn { background:#8a5600; } #hint.good { background:rgba(16,94,56,.85); }
+  #bar { position:absolute; left:12px; right:12px; bottom:28px; display:flex; gap:12px; align-items:center; background:rgba(0,0,0,.6); border-radius:12px; padding:10px 14px; }
+  #count { flex:1; font-variant-numeric:tabular-nums; }
+  #stop { pointer-events:auto; width:auto; margin:0; background:#fff; color:#111; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Room recorder</h1>
+  <p class="muted">Saves sharp photos and the phone's path while you walk. Everything stays on this phone until you save the file.</p>
+  <h2>How to film</h2>
+  <ul>
+    <li>Turn the lights on. Start by pointing at the floor and moving slowly.</li>
+    <li>Walk around the edge of the room, looking across to the far side.</li>
+    <li>Step sideways instead of turning on the spot.</li>
+    <li>Finish where you started. One minute is enough for a first try.</li>
+  </ul>
+  <button id="go" disabled>Start recording</button>
+  <div id="status" role="status"></div>
+  <section id="done" hidden>
+    <h2>Recording</h2>
+    <div id="summary"></div>
+    <div id="thumbs"></div>
+    <button id="save">Save the .zip</button>
+    <textarea id="out" readonly aria-label="Recording report"></textarea>
+    <button id="copy" class="secondary">Copy report</button>
+  </section>
+</main>
+
+<div id="overlay">
+  <div id="hint">Starting…</div>
+  <div id="bar"><div id="count"></div><button id="stop">Stop</button></div>
+</div>
+
+<script id="worker-src" type="text/plain">
+// Gets full-size candidate frames, keeps the sharpest one of each window, and turns it into a JPEG.
+'use strict';
+const CRC = new Uint32Array(256).map((_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+
+function measure(px, w, h) {   // sharpness = variance of the Laplacian (green channel), plus mean brightness
+  let n = 0, s = 0, s2 = 0, b = 0; const row = w * 4;
+  for (let y = 3; y < h - 3; y += 3) for (let x = 3; x < w - 3; x += 3) {
+    const i = y * row + x * 4 + 1, l = 4 * px[i] - px[i - 4] - px[i + 4] - px[i - row] - px[i + row];
+    s += l; s2 += l * l; b += px[i]; n++;
+  }
+  return { sharp: s2 / n - (s / n) ** 2, bright: b / n };
+}
+
+let best = null, queue = Promise.resolve();
+async function encode(f) {
+  const t = performance.now(), c = new OffscreenCanvas(f.w, f.h);
+  c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(f.buf), f.w, f.h), 0, 0);
+  const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.93 });
+  const crc = crc32(new Uint8Array(await blob.arrayBuffer()));
+  postMessage({ type: 'saved', blob, crc, meta: f.meta, sharp: f.sharp, bright: f.bright, ms: performance.now() - t });
+}
+function release() { if (best) { const f = best; best = null; queue = queue.then(() => encode(f)).catch(e => postMessage({ type: 'error', message: e.message })); } }
+onmessage = e => {
+  const m = e.data;
+  if (m.type === 'frame') {
+    if (best && best.meta.window !== m.meta.window) release();
+    Object.assign(m, measure(new Uint8Array(m.buf), m.w, m.h));
+    if (!best || m.sharp > best.sharp) best = m;
+    postMessage({ type: 'measured', bright: m.bright });
+  } else if (m.type === 'flush') { release(); queue.then(() => postMessage({ type: 'flushed' })); }
+};
+</script>
+
+<script>
+'use strict';
+const VERSION = 'room-recorder v1';
+const CFG = {
+  candidateMs: 110,       // how often a frame is read back for a sharpness check
+  windowMs: 350,          // one photo per window at most...
+  windowMetres: 0.05,     // ...and only after the phone moved this far
+  windowDegrees: 4,       // ...or turned this much
+  maxPhotos: 400, maxSeconds: 180,       // stops by itself here
+  settleMs: 1000,         // steady tracking needed before recording starts
+  fastMetres: 0.6, fastDegrees: 45,        // per second: above this, "slow down"
+  spinDegrees: 70, spinMetres: 0.20,       // turning on the spot, over spinMs
+  spinMs: 3000, dark: 45
+};
+const $ = id => document.getElementById(id);
+let rec = null;      // current recording
+let zipUrl = null;
+
+function setHint(text, cls) { const h = $('hint'); if (h.textContent !== text) h.textContent = text; if (h.className !== cls) h.className = cls; }
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+const angle = (a, b) => 2 * Math.acos(Math.min(1, Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]))) * 180 / Math.PI;
+const r3 = v => Math.round(v * 1000) / 1000;
+
+async function ready() {
+  let ok = false;
+  try { ok = !!navigator.xr && await navigator.xr.isSessionSupported('immersive-ar'); } catch (e) {}
+  $('go').disabled = !ok;
+  if (!ok) $('status').textContent = 'AR is not available here. Open this page in Chrome on the Android phone.';
+}
+
+// ---------------------------------------------------------------- GPU: copy the camera image and read it back without stalling
+function makeReader(gl) {
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = gl.createProgram();
+  // v is flipped so that the first row read back is the top of the picture
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, 'attribute vec2 p; varying vec2 uv; void main(){ uv = vec2(p.x, -p.y) * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }'));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, 'precision highp float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor = vec4(texture2D(t, uv).rgb, 1.0); }'));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('shader: ' + gl.getProgramInfoLog(prog));
+  const quad = gl.createBuffer(), loc = gl.getAttribLocation(prog, 'p');
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const fb = gl.createFramebuffer(); let target = null, tw = 0, th = 0;
+  const slots = [0, 1, 2].map(() => ({ pbo: gl.createBuffer(), size: 0, sync: null }));
+  return {
+    grab(tex, w, h, meta) {      // false when all slots are busy
+      const s = slots.find(x => !x.sync); if (!s) return false;
+      if (w !== tw || h !== th) {
+        if (target) gl.deleteTexture(target);
+        target = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, target); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h); tw = w; th = h;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+      gl.viewport(0, 0, w, h); gl.disable(gl.BLEND); gl.useProgram(prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, s.pbo);
+      if (s.size !== w * h * 4) { s.size = w * h * 4; gl.bufferData(gl.PIXEL_PACK_BUFFER, s.size, gl.STREAM_READ); }
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      s.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); s.meta = meta; s.w = w; s.h = h; s.t = performance.now();
+      gl.flush(); return true;
+    },
+    poll(deliver) {              // hands over finished frames, oldest first
+      for (const s of slots.filter(x => x.sync).sort((a, b) => a.t - b.t)) {
+        const st = gl.clientWaitSync(s.sync, 0, 0);
+        if (st === gl.TIMEOUT_EXPIRED) break;
+        gl.deleteSync(s.sync); s.sync = null;
+        if (st === gl.WAIT_FAILED) continue;
+        const buf = new Uint8Array(s.size);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, s.pbo); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, buf); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        deliver(buf.buffer, s.w, s.h, s.meta, performance.now() - s.t);
+      }
+      return slots.some(x => x.sync);
+    }
+  };
+}
+
+// ---------------------------------------------------------------- recording
+async function start() {
+  if (rec && rec.photos.length && !rec.saved && !confirm('Discard the last recording? It has not been saved.')) return;
+  $('go').disabled = true; $('done').hidden = true; $('status').textContent = 'Starting AR. Allow what Chrome asks for.';
+  const asked = performance.now(); let session;
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local', 'camera-access', 'dom-overlay'], optionalFeatures: ['local-floor'], domOverlay: { root: $('overlay') }
+    });
+  } catch (e) {
+    $('go').disabled = false;
+    $('status').textContent = 'AR did not start (' + e.message + '). ' + (performance.now() - asked < 300
+      ? 'Chrome refused at once, which usually means AR is blocked: check Chrome > Settings > Site settings > Augmented reality, then force-stop Chrome and try again.'
+      : 'Check that Google Play Services for AR is up to date, and that Chrome may use the camera.');
+    return;
+  }
+  const R = rec = {
+    session, photos: [], path: [], gaps: [], warnings: { fast: 0, spin: 0, dark: 0 }, errors: [], saved: false,
+    frames: 0, tracked: 0, measured: 0, skippedBusy: 0, inWorker: 0, readMs: [], encodeMs: [], started: new Date().toISOString()
+  };
+  try { await record(R); }
+  catch (e) { R.errors.push('setup: ' + e.message); $('status').textContent = 'Recording failed: ' + e.message; $('go').disabled = false; try { await session.end(); } catch (e2) {} }
+}
+
+async function record(R) {
+  const session = R.session;
+  const gl = document.createElement('canvas').getContext('webgl2', { xrCompatible: true, alpha: true });
+  if (!gl) throw new Error('WebGL2 is not available');
+  await gl.makeXRCompatible();
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+  const binding = new XRWebGLBinding(session, gl), reader = makeReader(gl);
+  let space; R.floorLevel = true;
+  try { space = await session.requestReferenceSpace('local-floor'); } catch (e) { R.floorLevel = false; space = await session.requestReferenceSpace('local'); }
+
+  const workerUrl = URL.createObjectURL(new Blob([$('worker-src').textContent], { type: 'text/javascript' }));
+  const worker = new Worker(workerUrl);
+  let flushed, bright = 128; const flushDone = new Promise(r => { flushed = r; });
+  worker.onmessage = e => {
+    const m = e.data;
+    if (m.type === 'measured') { R.inWorker--; R.measured++; bright += (m.bright - bright) * 0.2; }
+    else if (m.type === 'saved') { R.photos.push(m); R.encodeMs.push(m.ms); }
+    else if (m.type === 'error') R.errors.push('worker: ' + m.message);
+    else if (m.type === 'flushed') flushed();
+  };
+  worker.onerror = e => { R.errors.push('worker: ' + e.message); flushed(); };
+  const deliver = (buf, w, h, meta, ms) => { R.readMs.push(ms); R.inWorker++; worker.postMessage({ type: 'frame', buf, w, h, meta }, [buf]); };
+
+  let t0 = null, lastSeen = null, steadyFrom = null, gapFrom = null, lastCandidate = -1e9, win = 0, winStart = 0, winPos = null, winRot = null;
+  const recent = [];   // poses of the last few seconds, for the speed and spin warnings
+  let warned = '';
+  session.addEventListener('select', () => {});
+  $('overlay').addEventListener('beforexrselect', e => e.preventDefault());
+  if (space.addEventListener) space.addEventListener('reset', () => R.errors.push('AR origin was reset at ' + (t0 === null ? 'start' : r3((performance.now() - t0) / 1000) + ' s')));
+  $('stop').onclick = () => session.end();
+  $('overlay').style.display = 'block'; $('count').textContent = ''; setHint('Point at the floor and move slowly', '');
+  const opened = performance.now();
+
+  function warn(kind) { if (warned !== kind) { warned = kind; if (kind in R.warnings) R.warnings[kind]++; } }
+
+  function onFrame(_, frame) {
+    session.requestAnimationFrame(onFrame);
+    const now = performance.now(); R.frames++;
+    const layer = session.renderState.baseLayer;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    reader.poll(deliver);
+
+    const pose = frame.getViewerPose(space);
+    if (!pose || pose.emulatedPosition) {
+      steadyFrom = null; recent.length = 0;
+      if (t0 !== null) {
+        if (gapFrom === null) gapFrom = now;
+        if (now - gapFrom > 250) { setHint('Tracking lost. Hold still, then go back to where you were', 'bad'); warn('lost'); }
+      }
+      return;
+    }
+    R.tracked++;
+    if (gapFrom !== null) { R.gaps.push({ at: r3((gapFrom - t0) / 1000), seconds: r3((now - gapFrom) / 1000) }); gapFrom = null; }
+    const p = pose.transform.position, q = pose.transform.orientation, pos = [p.x, p.y, p.z], rot = [q.x, q.y, q.z, q.w];
+
+    if (t0 === null) {      // wait for steady tracking, then start by itself
+      if (steadyFrom === null) steadyFrom = now;
+      if (now - steadyFrom < CFG.settleMs) return;
+      t0 = winStart = now; winPos = pos; winRot = rot; R.startupSeconds = r3((now - opened) / 1000);
+    }
+    const t = (now - t0) / 1000;
+    if (t > CFG.maxSeconds || win >= CFG.maxPhotos) { R.hitLimit = true; session.end(); return; }
+
+    // guidance
+    recent.push({ now, pos, rot }); while (now - recent[0].now > CFG.spinMs) recent.shift();
+    const ago = recent.find(r => now - r.now <= 350), dt = (now - ago.now) / 1000;
+    const speed = dt > 0.15 ? dist(pos, ago.pos) / dt : 0, turn = dt > 0.15 ? angle(rot, ago.rot) / dt : 0;
+    const old = recent[0], spinning = angle(rot, old.rot) > CFG.spinDegrees && dist(pos, old.pos) < CFG.spinMetres;
+    if (speed > CFG.fastMetres || turn > CFG.fastDegrees) { setHint('Slow down', 'warn'); warn('fast'); }
+    else if (spinning) { setHint('Step sideways, do not turn on the spot', 'warn'); warn('spin'); }
+    else if (bright < CFG.dark) { setHint('Too dark. Turn on more light', 'warn'); warn('dark'); }
+    else { setHint('Good. Keep going', 'good'); warn(''); }
+    $('count').textContent = R.photos.length + ' photos · ' + Math.floor(t) + ' s';
+    if (!R.path.length || t - R.path[R.path.length - 1][0] >= 0.1) R.path.push([r3(t), ...pos.map(r3), ...rot.map(v => +v.toFixed(5))]);
+
+    // photo: a new window opens once enough time and movement have passed
+    if (now - winStart >= CFG.windowMs && (dist(pos, winPos) >= CFG.windowMetres || angle(rot, winRot) >= CFG.windowDegrees)) { win++; winStart = now; winPos = pos; winRot = rot; }
+    if (now - lastCandidate < CFG.candidateMs) return;
+    const view = pose.views.find(v => v.camera); if (!view) return;
+    if (R.inWorker >= 4) { R.skippedBusy++; return; }     // keep memory bounded on a slow phone
+    try {
+      const tex = binding.getCameraImage(view.camera); if (!tex) return;
+      const w = view.camera.width, h = view.camera.height, P = view.projectionMatrix;
+      const meta = { window: win, t: r3(t), cameraToWorld: Array.from(view.transform.matrix), speed: r3(speed), turn: r3(turn),
+        fx: P[0] * w / 2, fy: P[5] * h / 2, cx: (1 - P[8]) * w / 2, cy: (1 + P[9]) * h / 2, w, h };
+      if (reader.grab(tex, w, h, meta)) lastCandidate = now; else R.skippedBusy++;
+    } catch (e) { if (R.errors.length < 10) R.errors.push('frame: ' + e.message); }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  }
+
+  session.addEventListener('end', async () => {
+    const ended = performance.now();
+    if (gapFrom !== null) R.gaps.push({ at: r3((gapFrom - t0) / 1000), seconds: r3((ended - gapFrom) / 1000), untilEnd: true });
+    R.seconds = t0 === null ? 0 : r3((ended - t0) / 1000);
+    $('overlay').style.display = 'none'; $('status').textContent = 'Finishing the last photos…';
+    const until = ended + 3000;
+    while (reader.poll(deliver) && performance.now() < until) await new Promise(r => setTimeout(r, 20));
+    worker.postMessage({ type: 'flush' });
+    await Promise.race([flushDone, new Promise(r => setTimeout(r, 20000))]);
+    worker.terminate(); URL.revokeObjectURL(workerUrl);
+    finish(R);
+  });
+  session.requestAnimationFrame(onFrame);
+}
+
+// ---------------------------------------------------------------- results
+const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+const pct = (a, q) => a.length ? [...a].sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(a.length * q))] : null;
+
+function finish(R) {
+  R.photos.sort((a, b) => a.meta.window - b.meta.window);
+  R.photos.forEach((p, i) => { p.name = 'frame_' + String(i + 1).padStart(5, '0') + '.jpg'; });
+  let walked = 0; for (let i = 1; i < R.path.length; i++) walked += dist(R.path[i].slice(1, 4), R.path[i - 1].slice(1, 4));
+  const sharp = R.photos.map(p => p.sharp), bytes = R.photos.reduce((s, p) => s + p.blob.size, 0), first = R.photos[0];
+  R.report = {
+    page: VERSION, started: R.started, userAgent: navigator.userAgent, seconds: R.seconds, startupSeconds: R.startupSeconds ?? null, hitLimit: !!R.hitLimit,
+    photos: R.photos.length, photoSize: first ? [first.meta.w, first.meta.h] : null, megabytes: +(bytes / 1e6).toFixed(1),
+    walkedMetres: +walked.toFixed(2), floorLevel: R.floorLevel, trackingGaps: R.gaps, warnings: R.warnings,
+    arFrames: R.frames, trackedFrames: R.tracked, checked: R.measured, skippedBusy: R.skippedBusy,
+    readMs: { mean: Math.round(mean(R.readMs)), p95: Math.round(pct(R.readMs, 0.95)) }, encodeMs: { mean: Math.round(mean(R.encodeMs)), p95: Math.round(pct(R.encodeMs, 0.95)) },
+    sharpness: { p10: Math.round(pct(sharp, 0.1)), median: Math.round(pct(sharp, 0.5)), p90: Math.round(pct(sharp, 0.9)) }, errors: R.errors
+  };
+  $('go').disabled = false; $('go').textContent = 'Record again'; $('done').hidden = false;
+  $('out').value = JSON.stringify(R.report, null, 1);
+  const n = R.photos.length, lost = R.gaps.reduce((s, g) => s + g.seconds, 0);
+  $('status').textContent = n ? '' : 'No photos were saved. Copy the report below and send it back.';
+  $('summary').textContent = R.startupSeconds === undefined ? 'The phone never found its position, so recording did not start. Try again with more light, pointing at a floor or wall with some pattern on it.' : n + ' photos in ' + Math.round(R.seconds) + ' s, ' + R.report.walkedMetres + ' m walked, ' + R.report.megabytes + ' MB. '
+    + (lost ? 'Tracking was lost for ' + lost.toFixed(1) + ' s in total. ' : 'Tracking was never lost. ')
+    + (n < 40 ? 'That is few photos for a room: walk a longer path next time.' : '');
+  $('save').disabled = !n;
+  const box = $('thumbs'); box.querySelectorAll('img').forEach(i => URL.revokeObjectURL(i.src)); box.textContent = '';
+  for (let k = 0; k < Math.min(5, n); k++) { const i = new Image(); i.alt = 'Photo from the recording'; i.src = URL.createObjectURL(R.photos[Math.floor(k * n / Math.min(5, n))].blob); box.append(i); }
+}
+
+// Plain (uncompressed) zip: JPEGs do not get smaller anyway
+function makeZip(files) {
+  const enc = new TextEncoder(), parts = [], dir = []; let at = 0;
+  const d = new Date(), time = d.getHours() << 11 | d.getMinutes() << 5 | d.getSeconds() >> 1, date = (d.getFullYear() - 1980) << 9 | (d.getMonth() + 1) << 5 | d.getDate();
+  for (const f of files) {
+    const name = enc.encode(f.name), v = new DataView(new ArrayBuffer(30));
+    v.setUint32(0, 0x04034b50, true); v.setUint16(4, 20, true); v.setUint16(10, time, true); v.setUint16(12, date, true);
+    v.setUint32(14, f.crc, true); v.setUint32(18, f.blob.size, true); v.setUint32(22, f.blob.size, true); v.setUint16(26, name.length, true);
+    parts.push(v.buffer, name, f.blob);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(12, time, true); c.setUint16(14, date, true);
+    c.setUint32(16, f.crc, true); c.setUint32(20, f.blob.size, true); c.setUint32(24, f.blob.size, true); c.setUint16(28, name.length, true); c.setUint32(42, at, true);
+    dir.push(c.buffer, name); at += 30 + name.length + f.blob.size;
+  }
+  const size = dir.reduce((s, x) => s + x.byteLength, 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, size, true); e.setUint32(16, at, true);
+  return new Blob([...parts, ...dir, e.buffer], { type: 'application/zip' });
+}
+function crcText(u8) { let c = -1; for (const b of u8) { c ^= b; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; } return (c ^ -1) >>> 0; }
+
+function save() {
+  const R = rec, data = {
+    format: 'room-capture', version: 1, report: R.report, config: CFG,
+    conventions: 'Metres, +Y up. cameraToWorld is a column-major 4x4 matrix; the camera looks along its -Z axis with +Y up (OpenGL/WebXR). fx, fy, cx, cy are in pixels from the top-left corner. t is seconds from the start.',
+    photos: R.photos.map(p => ({ file: p.name, ...p.meta, sharpness: Math.round(p.sharp), brightness: Math.round(p.bright) })),
+    pathColumns: ['t', 'x', 'y', 'z', 'qx', 'qy', 'qz', 'qw'], path: R.path
+  };
+  const json = new TextEncoder().encode(JSON.stringify(data));
+  const zip = makeZip([...R.photos.map(p => ({ name: p.name, blob: p.blob, crc: p.crc })), { name: 'capture.json', blob: new Blob([json]), crc: crcText(json) }]);
+  if (zipUrl) URL.revokeObjectURL(zipUrl);
+  zipUrl = URL.createObjectURL(zip);
+  const a = document.createElement('a'); a.href = zipUrl; a.download = 'room-' + R.started.slice(0, 19).replace(/[:T]/g, '-') + '.zip'; a.click();
+  R.saved = true; $('status').textContent = 'Saving to Downloads: ' + a.download;
+}
+
+$('go').onclick = start; $('save').onclick = save;
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('out').value); $('copy').textContent = 'Copied'; }
+  catch (e) { $('out').select(); $('copy').textContent = 'Select the text above and copy it'; }
+  setTimeout(() => { $('copy').textContent = 'Copy report'; }, 2500);
+};
+addEventListener('beforeunload', e => { if (rec && rec.photos.length && !rec.saved) e.preventDefault(); });
+ready();
+</script>
+</body>
+</html>
