@@ -1,6 +1,6 @@
 """Train a Gaussian splat on your AWS GPU workstation (the team's gpu-compute setup), like run_pod.py.
 
-Usage:  python run_aws.py data.tgz out_dir [steps] [--features features.json]
+Usage:  python run_aws.py data.tgz out_dir [steps] [--features features.json] [--fixed-colours]
   Same arguments and the same results as run_pod.py (results.tgz + gpu_run.json), so the rest of
   the pipeline does not care which one ran.
 Needs the `gpu` command from gpu-compute, set up once (`gpu setup`), and a login from the last 12 h:
@@ -70,7 +70,7 @@ def status():
     return (state.group(1) if state else '?'), (itype.group(2) if itype else '?'), (itype.group(1) if itype else '?')
 
 
-def main(data_tgz, out_dir, steps=15000, features=None):
+def main(data_tgz, out_dir, steps=15000, features=None, fixed=False):
     os.makedirs(out_dir, exist_ok=True)
     t0 = time.time()
     state, itype, iid = status()
@@ -104,7 +104,7 @@ def main(data_tgz, out_dir, steps=15000, features=None):
         # --cpus leaves half a core free, so ssh still answers while gsplat compiles on all the others
         docker = (f'docker run --rm --name {CONTAINER} --gpus all --ipc=host --cpus=$(awk "BEGIN {{print $(nproc) - 0.5}}") --user $(id -u):$(id -g) -v $HOME/{REMOTE}:/workspace -w /workspace'
                   ' -e HOME=/workspace/.home -e PIP_USER=1 -e PYTHONUSERBASE=/workspace/.pyuser -e HF_HOME=/workspace/.hf'
-                  f' -e STEPS={int(steps)} {IMAGE} bash train_job.sh')
+                  f' -e STEPS={int(steps)} -e FIXED_COLOURS={int(fixed)} {IMAGE} bash train_job.sh')
         job = f'cd ~/{REMOTE} && mkdir -p .home && {docker} >> job.log 2>&1; echo $? > job.exit'
         r = ssh(f"nohup bash -c '{job}' > /dev/null 2>&1 < /dev/null &")
         if r.returncode != 0:
@@ -145,12 +145,14 @@ def main(data_tgz, out_dir, steps=15000, features=None):
             print('workstation was already running before, so it is left running (it stops itself when idle)', flush=True)
         mins = (time.time() - (t_run or t0)) / 60
         json.dump({'gpu': gpu_name, 'backend': 'aws', 'instance': iid, 'instance_type': itype, 'usd_per_hour': rate,
-                   'minutes': round(mins, 1), 'est_cost_usd': round(rate * mins / 60, 2), 'steps': int(steps), 'ok': ok},
+                   'minutes': round(mins, 1), 'est_cost_usd': round(rate * mins / 60, 2), 'steps': int(steps), 'fixed_colours': fixed, 'ok': ok},
                   open(os.path.join(out_dir, 'gpu_run.json'), 'w'), indent=1)
 
 
 if __name__ == '__main__':
     a = sys.argv[1:]; feat = None
+    fixed = '--fixed-colours' in a  # one colour per splat, whatever the viewing angle
+    if fixed: a.remove('--fixed-colours')
     if '--features' in a:
         k = a.index('--features'); feat = a[k + 1]; del a[k:k + 2]
-    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat)
+    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat, fixed)

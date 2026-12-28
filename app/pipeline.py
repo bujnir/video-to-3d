@@ -6,6 +6,7 @@ Usage:
             A .zip from the room recorder (capture/) also holds the phone's path, which is then used for the camera poses
     --fps   frames taken per second of video (2 is right for a slow walk-through)
     --steps GPU training steps: 7000 = quick preview, 15000 = standard, 30000 = best
+    --fixed-colours  one colour per splat, so the web viewer looks like the trained model (shiny things look flatter)
     --gpu   runpod (default, rents a GPU) or aws (your gpu-compute workstation; run `gpu login` first)
   The RunPod key is read from the RUNPOD_API_KEY environment variable and is only passed to
   the GPU step; it is never written to disk or to the logs.
@@ -34,6 +35,7 @@ ap.add_argument('--features', default=str(ROOT / '6_features' / 'features.json')
 ap.add_argument('--gpu', choices=['runpod', 'aws'], default=os.environ.get('GPU_BACKEND', 'runpod'),
                 help='where to train: a rented RunPod GPU (needs RUNPOD_API_KEY) or your AWS GPU workstation (needs `gpu login`)')
 ap.add_argument('--no-features', action='store_true', help='skip step 6 (finding CCTV cameras and other features)')
+ap.add_argument('--fixed-colours', action='store_true', help='train one colour per splat instead of colours that change with the viewing angle')
 args = ap.parse_args()
 
 src = Path(args.input).resolve()
@@ -141,6 +143,7 @@ def pack():
 
 def gpu():
     feat = [] if args.no_features else ['--features', args.features]  # step 6a runs on the GPU too, while we have it
+    if args.fixed_colours: feat.append('--fixed-colours')
     if args.gpu == 'aws':  # the team's AWS workstation (gpu-compute); same job, same results
         run([PY, '3_gaussian_splat/run_aws.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat])
     else:
@@ -260,7 +263,7 @@ def package():
               ('Cameras', 'cameras', {'points.ply': 'sparse 3D point cloud', 'cameras.json': 'camera positions used by the viewer'})]
     files = [{'group': g, 'items': [{'path': f'{folder}/{f}', 'what': w, 'mb': mb(out / folder / f)} for f, w in items.items() if (out / folder / f).exists()]}
              for g, folder, items in groups]
-    report = {'name': name, 'input': src.name, 'created': time.strftime('%Y-%m-%d %H:%M'), 'settings': {'fps': args.fps, 'steps': args.steps, 'width': args.width},
+    report = {'name': name, 'input': src.name, 'created': time.strftime('%Y-%m-%d %H:%M'), 'settings': {'fps': args.fps, 'steps': args.steps, 'width': args.width, 'fixed_colours': args.fixed_colours},
               'stats': stats, 'gpu': run_info, 'minutes_per_step': timings, 'files': files}
     json.dump(report, open(out / 'report.json', 'w'), indent=1); shutil.copy(out / 'report.json', v / 'report.json')
 

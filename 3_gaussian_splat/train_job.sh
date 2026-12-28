@@ -30,9 +30,12 @@ else
 fi
 cd "$GS/examples"
 echo "== stage: train ($STEPS steps)"
+# FIXED_COLOURS=1: never switch on the view-dependent colour stages, so each splat has one colour. The web
+# viewer and the .splat file only hold that one colour, so they then show exactly what was trained.
+EXTRA=(); [ "${FIXED_COLOURS:-0}" = 1 ] && EXTRA=(--sh_degree_interval 1000000)
 START=$(date +%s)
 python simple_trainer.py default --data_dir "$WS/data" --data_factor 1 --result_dir "$WS/out" \
-  --max_steps "$STEPS" --eval_steps "$STEPS" --save_steps "$STEPS" --disable_viewer
+  --max_steps "$STEPS" --eval_steps "$STEPS" --save_steps "$STEPS" --disable_viewer ${EXTRA[@]+"${EXTRA[@]}"}
 echo "TRAIN_SECONDS $(( $(date +%s) - START ))" | tee "$WS/out/train_seconds.txt"
 echo "== stage: convert"
 CK=$(ls -t "$WS"/out/ckpts/*.pt | head -1)

@@ -1,6 +1,6 @@
 """Train a Gaussian splat on a rented RunPod GPU, then delete the pod.
 
-Usage:  python run_pod.py data.tgz out_dir [steps] [--features features.json]
+Usage:  python run_pod.py data.tgz out_dir [steps] [--features features.json] [--fixed-colours]
   data.tgz    from pack_for_gpu.py (photos + COLMAP model)
   steps       training steps, default 15000 (7000 = quicker preview)
   --features  also run step 6a (6_features/detect.py: CCTV cameras, ...) on the GPU after training,
@@ -70,7 +70,7 @@ def create_pod(token):
     raise RuntimeError(f'no GPU pod could be created: {last}')
 
 
-def main(data_tgz, out_dir, steps=15000, features=None):
+def main(data_tgz, out_dir, steps=15000, features=None, fixed=False):
     if not os.environ.get('RUNPOD_API_KEY'):
         raise SystemExit('RUNPOD_API_KEY is not set.')
     os.makedirs(out_dir, exist_ok=True)
@@ -99,7 +99,7 @@ def main(data_tgz, out_dir, steps=15000, features=None):
             for dst, src in (('splat_view.json', os.path.join(os.path.dirname(os.path.abspath(data_tgz)), 'splat_view.json')),
                              ('features.json', features), ('detect.py', os.path.join(HERE, '..', '6_features', 'detect.py'))):
                 job(base, token, 'PUT', '/f/' + dst, open(src, 'rb').read())
-        script = f'export STEPS={int(steps)}\n'.encode() + open(os.path.join(HERE, 'train_job.sh'), 'rb').read()
+        script = f'export STEPS={int(steps)} FIXED_COLOURS={int(fixed)}\n'.encode() + open(os.path.join(HERE, 'train_job.sh'), 'rb').read()
         job(base, token, 'POST', '/run', script)
         last = ''
         while True:
@@ -126,12 +126,14 @@ def main(data_tgz, out_dir, steps=15000, features=None):
             print(f'WARNING: could not delete pod {pid}; delete it in the RunPod console. ({e})', flush=True)
         mins = (time.time() - t0) / 60
         json.dump({'gpu': gpu, 'pod_id': pid, 'usd_per_hour': rate, 'minutes': round(mins, 1),
-                   'est_cost_usd': round(rate * mins / 60, 2), 'steps': int(steps), 'ok': ok},
+                   'est_cost_usd': round(rate * mins / 60, 2), 'steps': int(steps), 'fixed_colours': fixed, 'ok': ok},
                   open(os.path.join(out_dir, 'gpu_run.json'), 'w'), indent=1)
 
 
 if __name__ == '__main__':
     a = sys.argv[1:]; feat = None
+    fixed = '--fixed-colours' in a  # one colour per splat, whatever the viewing angle
+    if fixed: a.remove('--fixed-colours')
     if '--features' in a:
         k = a.index('--features'); feat = a[k + 1]; del a[k:k + 2]
-    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat)
+    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat, fixed)
