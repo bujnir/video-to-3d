@@ -298,7 +298,8 @@ void main () {
   vColor = texelFetch(uCol, uv, 0);
   vPos = position;
   vec2 ctr = p2.xy / p2.w;
-  gl_Position = vec4(ctr + position.x * major / viewport + position.y * minor / viewport, 0.0, 1.0);
+  // clip space is 2 units across the viewport, so pixels / viewport needs a factor 2 (without it blobs are half size, with gaps)
+  gl_Position = vec4(ctr + 2.0 * (position.x * major + position.y * minor) / viewport, 0.0, 1.0);
 }`;
   const FS = `#version 300 es
 precision highp float;
