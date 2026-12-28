@@ -146,7 +146,7 @@ li+li{margin-top:4px}
   <div class="viewer-band">
     <div id="splatwrap">
       <canvas id="splat" aria-label="Interactive photo-real 3D model of the room"></canvas>
-      <div class="legend" style="pointer-events:none">drag to orbit · scroll or pinch to zoom · starts at photo 1</div>
+      <div class="legend" style="pointer-events:none">drag to orbit · scroll or pinch to zoom · starts at one of your photos</div>
       <div id="sp-status">Loading the 3D model…</div>
     </div>
     <div class="vbar">
@@ -211,7 +211,7 @@ li+li{margin-top:4px}
     <div id="blkwrap">
       <canvas id="blk-splat" aria-label="Photo-real model of the room with the simplified shapes drawn on top"></canvas>
       <canvas id="blk-shapes" aria-hidden="true"></canvas>
-      <div class="legend">drag to orbit · scroll or pinch to zoom · starts at photo 1</div>
+      <div class="legend">drag to orbit · scroll or pinch to zoom · starts at one of your photos</div>
       <div id="blk-status">Scroll here to load the model…</div>
     </div>
     <div class="vbar">
@@ -391,6 +391,8 @@ onmessage = (e) => {
 
     const V = opts.view; const fxRef = V.fx / V.w;
     const up = V.up, center = V.center;
+    // open on photo 1, unless it looks steeply down or up (filming often starts at the floor): then on the first level one
+    const steep = c => Math.abs(c.R[6] * up[0] + c.R[7] * up[1] + c.R[8] * up[2]), start = steep(V.cams[0]) > 0.4 ? Math.max(0, V.cams.findIndex(c => steep(c) < 0.2)) : 0;
     let n = 0, ready = false, sortedCount = 0;
     let state = { yaw: 0, pitch: 0.35, dist: Math.max(2.5, V.radius * 0.9), target: V.cam_center };
     let view = null, dirty = true, mode = 'photo', flyT = 0, photoView = null;
@@ -435,7 +437,8 @@ onmessage = (e) => {
     function draw() {
       resize();
       const W = canvas.width, H = canvas.height;
-      const f = fxRef * W;                      // same horizontal field of view as the training photos
+      // same field of view as the training photos: across the width, or for upright phone photos over the height
+      const f = V.h > V.w ? V.fx / V.h * H : fxRef * W;
       const znear = 0.05, zfar = 200;
       const proj = [2 * f / W, 0, 0, 0, 0, -2 * f / H, 0, 0, 0, 0, zfar / (zfar - znear), 1, 0, 0, -(zfar * znear) / (zfar - znear), 0];
       gl.viewport(0, 0, W, H);
@@ -461,7 +464,7 @@ onmessage = (e) => {
     function frame() {
       if (ready) {
         if (mode === 'fly') { flyT += 0.012; view = camView(flyT); dirty = true; }
-        else if (mode === 'photo') { if (!photoView) photoView = camView(0); view = photoView; }
+        else if (mode === 'photo') { if (!photoView) photoView = camView(start); view = photoView; }
         else if (dirty || !view) view = orbitView();
         if (!lastSortView || view.some((v, i) => Math.abs(v - lastSortView[i]) > 0.01)) { lastSortView = view.slice(); requestSort(view); }
         if (dirty) { draw(); dirty = mode === 'fly'; }
@@ -557,9 +560,9 @@ onmessage = (e) => {
     return {
       count: () => n,
       fly(on) { mode = on ? 'fly' : 'photo'; if (!on) photoView = view; dirty = true; },
-      reset() { mode = 'photo'; photoView = camView(0); dirty = true; },
+      reset() { mode = 'photo'; photoView = camView(start); dirty = true; },
       photo(k) { mode = 'photo'; photoView = camView(k); dirty = true; },
-      cameras: () => V.cams.length,
+      cameras: () => V.cams.length, start,
     };
   };
 })();
@@ -577,7 +580,7 @@ onmessage = (e) => {
   fetch('splat_view.json').then(r => r.json()).then(v => {
     const sv = SplatViewer(document.getElementById('splat'), { parts: ['room_part0.b64.txt', 'room_part1.b64.txt'], view: v, onStatus: setStatus });
     if (!sv) return;
-    let k = 0;
+    let k = sv.start;
     const fly = document.getElementById('sp-fly');
     fly.addEventListener('click', () => { const on = fly.getAttribute('aria-pressed') !== 'true'; fly.setAttribute('aria-pressed', on); fly.textContent = on ? 'Stop' : 'Fly the camera path'; sv.fly(on); });
     const stopFly = () => { if (fly.getAttribute('aria-pressed') === 'true') fly.click(); };
@@ -780,7 +783,7 @@ onmessage = (e) => {
       // one of the two random halves of the splat is plenty for checking the fit
       const sv = SplatViewer(splatCanvas, { parts: ['room_part0.b64.txt'], view: v, onStatus: setStatus, onDraw: (view, f, W, H) => { last = [view, f, W, H]; render(); } });
       if (!sv) return;
-      let k = 0;
+      let k = sv.start;
       document.getElementById('blk-prev').addEventListener('click', () => { k = (k - 1 + sv.cameras()) % sv.cameras(); sv.photo(k); });
       document.getElementById('blk-next').addEventListener('click', () => { k = (k + 1) % sv.cameras(); sv.photo(k); });
     });
