@@ -42,7 +42,9 @@
   #chips span { background:rgba(0,0,0,.7); border:2px solid #ffb74d; border-radius:9px; padding:4px 9px; font-weight:600; }
   #chips span.ok { background:rgba(16,94,56,.95); border-color:#7fe0a8; }
   #corners button { pointer-events:auto; margin:0; width:auto; padding:14px 10px; background:#fff; color:#111; border:2px solid #111; }
-  #mark, #top { flex:1; }
+  #mark, #item, #top, #undo, #free, #wall { flex:1 1 40%; }
+  #kind { flex:1 1 100%; background:rgba(0,0,0,.75); border-radius:10px; padding:8px 12px; font-weight:600; }
+  #map { position:absolute; right:12px; top:156px; width:140px; height:140px; border-radius:12px; background:rgba(0,0,0,.65); }
   #stop { pointer-events:auto; width:auto; margin:0; background:#fff; color:#111; }
 </style>
 </head>
@@ -55,11 +57,13 @@
     <li>Turn the lights on. Start by pointing at the floor and moving slowly.</li>
     <li>Mark each corner: put the circle where the corner meets the floor and tap <b>Mark corner</b>. If furniture hides it, aim at where it would be.</li>
     <li>Mark the ceiling once: put the circle at the top of a corner you have marked, where the walls meet the ceiling, and tap <b>Mark ceiling</b>. Doing it at two or three corners gives a better height.</li>
+    <li>Mark each big item, such as a table, kitchen island, piano or couch: put the circle on the middle of it and tap <b>Mark item</b>. Then walk around it with the phone pointed <b>at it</b>. The ring around it turns green on the sides you have filmed.</li>
+    <li>The small map turns with you: up is where the phone points. Green floor is filmed from two or more directions, amber from one, dark not yet. It cannot tell what furniture or walls hide.</li>
     <li>Walk around the edge of the room, looking across to the far side. Each corner turns green when it has been filmed, from floor to ceiling, from 3 different places.</li>
     <li>Avoid filling the view with plain white wall. Keep some floor, furniture or a door frame in the picture.</li>
     <li>Do not point straight at windows or lamps.</li>
     <li>Step sideways instead of turning on the spot.</li>
-    <li>Finish where you started. It stops by itself after 5 minutes.</li>
+    <li>Finish where you started. It stops by itself after 7 minutes.</li>
   </ul>
   <button id="go" disabled>Start recording</button>
   <div id="status" role="status"></div>
@@ -77,7 +81,8 @@
   <svg id="marks" aria-hidden="true"></svg>
   <div id="aim"></div>
   <div id="hint">Starting…</div>
-  <div id="corners"><div id="chips"></div><button id="mark">Mark corner</button><button id="top" hidden>Mark ceiling</button><button id="undo" hidden>Undo</button></div>
+  <canvas id="map" width="280" height="280" aria-hidden="true"></canvas>
+  <div id="corners"><div id="chips"></div><div id="kind" hidden>Can you walk all the way around it?</div><button id="free" hidden>Yes, all around</button><button id="wall" hidden>No, against a wall</button><button id="mark">Mark corner</button><button id="item">Mark item</button><button id="top" hidden>Mark ceiling</button><button id="undo" hidden>Undo</button></div>
   <div id="bar"><div id="count"></div><button id="stop">Stop</button></div>
 </div>
 
@@ -121,13 +126,13 @@ onmessage = e => {
 
 <script>
 'use strict';
-const VERSION = 'room-recorder v3';
+const VERSION = 'room-recorder v4';
 const CFG = {
   candidateMs: 110,       // how often a frame is read back for a sharpness check
   windowMs: 350,          // one photo per window at most...
   windowMetres: 0.05,     // ...and only after the phone moved this far
   windowDegrees: 4,       // ...or turned this much
-  maxPhotos: 400, maxSeconds: 300,       // stops by itself here
+  maxPhotos: 500, maxSeconds: 420,       // stops by itself here
   settleMs: 1000,         // steady tracking needed before recording starts
   fastMetres: 0.6, fastDegrees: 45,        // per second: above this, "slow down"
   spinDegrees: 70, spinMetres: 0.20,       // turning on the spot, over spinMs
@@ -138,7 +143,11 @@ const CFG = {
   cornerLow: 0.3, cornerHigh: 2.0, cornerTop: 2.4,   // heights checked, and the post height until the ceiling is marked
   cornerRange: 8,         // metres
   ceilingMin: 1.8, ceilingMax: 7, ceilingAim: 8,     // believable heights in metres, and how close to the corner to aim, in degrees
-  ceilingSpread: 0.2      // metres between marks: above this they disagree
+  ceilingSpread: 0.2,     // metres between marks: above this they disagree
+  itemHeight: 0.75,       // metres: assumed height of the point aimed at, unless the phone has found the item's top
+  itemRange: 5, itemStep: 20,              // metres; an item's sides are counted in steps of this many degrees
+  itemFree: 13, itemWall: 5,               // steps needed: 260 degrees when it stands free, 100 against a wall
+  mapCell: 0.4, mapRange: 4, mapStep: 30   // floor squares in metres, how far a photo counts, degrees between directions
 };
 const $ = id => document.getElementById(id);
 let rec = null;      // current recording
@@ -185,6 +194,29 @@ function refresh(R) {   // after a mark, an undo or a better floor height: work 
   const h = R.corners.map(c => c.topRay ? heightAt(c, c.topRay, R.floorY) : null).filter(v => v !== null).sort((a, b) => a - b), k = h.length;
   R.ceiling = k ? (h[(k - 1) >> 1] + h[k >> 1]) / 2 : null; R.ceilingSpread = k ? h[k - 1] - h[0] : null;
   R.corners.forEach(c => recount(R, c));
+  for (const o of R.items) { placeItem(o, R.floorY); o.sides.clear(); R.photos.forEach(p => addSide(o, p)); }
+}
+// An item is also stored as an aiming ray, and lies where that ray is at the item's height.
+function placeItem(o, floorY) { const k = (floorY + o.h - o.from[1]) / o.dir[1]; o.at = [0, 1, 2].map(i => o.from[i] + o.dir[i] * k); }
+const usable = p => p.meta.speed <= CFG.fastMetres && p.meta.turn <= CFG.fastDegrees && p.burnt <= CFG.burnt && p.bright >= CFG.dark;
+const sideOf = (m, at, step) => Math.floor(((Math.atan2(m[12] - at[0], m[14] - at[2]) * 180 / Math.PI + 360) % 360) / step);
+function addSide(o, p) {
+  const m = p.meta, away = Math.hypot(m.cameraToWorld[12] - o.at[0], m.cameraToWorld[14] - o.at[2]);
+  if (usable(p) && away > 0.5 && away < CFG.itemRange && sees(m, o.at)) o.sides.add(sideOf(m.cameraToWorld, o.at, CFG.itemStep));
+}
+const needOf = o => o.wall ? CFG.itemWall : CFG.itemFree;
+const itemDone = o => o.sides.size >= needOf(o);
+const percent = o => Math.min(100, Math.floor(100 * o.sides.size / needOf(o)));
+// Map: for every floor square, the directions it was filmed from. Walls and furniture in the way are not known.
+function addSeen(R, p) {
+  if (!usable(p)) return;
+  const m = p.meta, g = CFG.mapCell, n = Math.ceil(CFG.mapRange / g), cx = Math.round(m.cameraToWorld[12] / g), cz = Math.round(m.cameraToWorld[14] / g);
+  for (let i = cx - n; i <= cx + n; i++) for (let j = cz - n; j <= cz + n; j++) {
+    const at = [i * g, R.floorY + 0.3, j * g];
+    if (Math.hypot(at[0] - m.cameraToWorld[12], at[2] - m.cameraToWorld[14]) > CFG.mapRange || !sees(m, at)) continue;
+    const key = i + ',' + j; if (!R.seen.has(key)) R.seen.set(key, new Set());
+    R.seen.get(key).add(sideOf(m.cameraToWorld, at, CFG.mapStep));
+  }
 }
 const viewsOf = c => Math.min(CFG.cornerViews, ...partsOf(c).map(k => c[k].length));
 const isDone = c => viewsOf(c) >= CFG.cornerViews;
@@ -261,7 +293,7 @@ async function start() {
     return;
   }
   const R = rec = {
-    session, photos: [], path: [], gaps: [], corners: [], floorY: null, ceiling: null, ceilingSpread: null, warnings: { fast: 0, spin: 0, dark: 0, burnt: 0, blank: 0 }, errors: [], saved: false,
+    session, photos: [], path: [], gaps: [], corners: [], items: [], seen: new Map(), floorY: null, ceiling: null, ceilingSpread: null, warnings: { fast: 0, spin: 0, dark: 0, burnt: 0, blank: 0 }, errors: [], saved: false,
     frames: 0, tracked: 0, measured: 0, skippedBusy: 0, inWorker: 0, readMs: [], encodeMs: [], started: new Date().toISOString()
   };
   try { await record(R); }
@@ -287,7 +319,7 @@ async function record(R) {
   worker.onmessage = e => {
     const m = e.data;
     if (m.type === 'measured') { R.inWorker--; R.measured++; bright += (m.bright - bright) * 0.2; burnt += (m.burnt - burnt) * 0.2; detail += (m.detail - detail) * 0.2; }
-    else if (m.type === 'saved') { R.photos.push(m); R.encodeMs.push(m.ms); R.corners.forEach(c => addView(c, m)); }
+    else if (m.type === 'saved') { R.photos.push(m); R.encodeMs.push(m.ms); R.corners.forEach(c => addView(c, m)); R.items.forEach(o => addSide(o, m)); addSeen(R, m); }
     else if (m.type === 'error') R.errors.push('worker: ' + m.message);
     else if (m.type === 'flushed') flushed();
   };
@@ -300,11 +332,11 @@ async function record(R) {
   session.addEventListener('select', () => {});
   $('overlay').addEventListener('beforexrselect', e => e.preventDefault());
   if (space.addEventListener) space.addEventListener('reset', () => R.errors.push('AR origin was reset at ' + (t0 === null ? 'start' : r3((performance.now() - t0) / 1000) + ' s')));
-  let aim = null, look = null, undos = [], stopAsked = -Infinity, note = '', noteUntil = 0;
+  let aim = null, look = null, undos = [], surface = null, asking = null, mapAt = 0, stopAsked = -Infinity, note = '', noteUntil = 0;
   const say = text => { note = text; noteUntil = performance.now() + 2500; };
   $('stop').onclick = () => {
-    const left = R.corners.filter(c => !isDone(c));
-    if (left.length && performance.now() - stopAsked > 5000) { stopAsked = performance.now(); say('Corner ' + left.map(c => c.n).join(', ') + ' not finished. Tap Stop again to end anyway'); return; }
+    const left = R.corners.filter(c => !isDone(c)).map(c => 'corner ' + c.n).concat(R.items.filter(o => !itemDone(o)).map(o => 'item ' + o.n));
+    if (left.length && performance.now() - stopAsked > 5000) { stopAsked = performance.now(); say('Not finished: ' + left.join(', ') + '. Tap Stop again to end anyway'); return; }
     session.end();
   };
   $('mark').onclick = () => {
@@ -315,6 +347,20 @@ async function record(R) {
     R.corners.push(c); refresh(R); say('Corner ' + c.n + ' marked');
     undos.push(() => { R.corners.pop(); return 'Corner ' + c.n + ' removed'; }); buttons();
   };
+  const itemAim = () => {      // where the circle meets the item: its top if the phone has found it, otherwise a usual height
+    if (!look || t0 === null || look.dir[1] > -0.05) return null;
+    const h = surface && performance.now() - surface.now < 300 ? surface.y - R.floorY : CFG.itemHeight, o = { from: look.from, dir: look.dir, h }; placeItem(o, R.floorY);
+    const away = Math.hypot(o.at[0] - o.from[0], o.at[2] - o.from[2]); return look.from[1] > R.floorY + h + 0.1 && away > 0.3 && away < CFG.itemRange ? o : null;
+  };
+  $('item').onclick = () => {
+    const o = itemAim(); if (!o) { say(t0 === null ? 'Wait until recording starts' : 'Go closer and aim the circle down at the middle of the item'); return; }
+    const same = R.items.find(i => Math.hypot(i.at[0] - o.at[0], i.at[2] - o.at[2]) < 0.6);
+    if (same) { say('That is already item ' + same.n); return; }
+    Object.assign(o, { n: String.fromCharCode(65 + R.items.length % 26), wall: false, sides: new Set() });
+    R.items.push(o); refresh(R); say('Item ' + o.n + ' marked'); asking = o;
+    undos.push(() => { R.items.pop(); return 'Item ' + o.n + ' removed'; }); buttons();
+  };
+  $('free').onclick = $('wall').onclick = e => { asking.wall = e.currentTarget === $('wall'); say(asking.wall ? 'Film item ' + asking.n + ' from the left, front and right' : 'Walk around item ' + asking.n + ', phone pointed at it'); asking = null; buttons(); };
   const topCorner = () => look && R.corners.filter(c => heightAt(c, look, R.floorY) !== null).sort((a, b) => off(a) - off(b))[0];
   const off = c => { const x = c.at[0] - look.from[0], z = c.at[2] - look.from[2]; return -(x * look.dir[0] + z * look.dir[2]) / Math.hypot(x, z); };   // smallest = closest to the aim
   $('top').onclick = () => {
@@ -324,12 +370,15 @@ async function record(R) {
     say(R.ceilingSpread > CFG.ceilingSpread ? 'Ceiling marks differ by ' + Math.round(R.ceilingSpread * 100) + ' cm. Undo, or mark again' : 'Ceiling ' + R.ceiling.toFixed(2) + ' m');
   };
   $('undo').onclick = () => { const u = undos.pop(); if (u) { say(u()); refresh(R); } buttons(); };
-  function buttons() { $('undo').hidden = !undos.length; $('top').hidden = !R.corners.length; drawChips(); }
+  function buttons() {
+    for (const id of ['kind', 'free', 'wall']) $(id).hidden = !asking;
+    $('mark').hidden = $('item').hidden = !!asking; $('undo').hidden = !!asking || !undos.length; $('top').hidden = !!asking || !R.corners.length; drawChips();
+  }
   let chipText = null;
   function drawChips() {
-    const text = R.corners.map(c => c.n + (isDone(c) ? ' ✓' : '  ' + viewsOf(c) + '/' + CFG.cornerViews)).join('|');
+    const all = [...R.corners.map(c => [c.n + (isDone(c) ? ' ✓' : '  ' + viewsOf(c) + '/' + CFG.cornerViews), isDone(c)]), ...R.items.map(o => [o.n + (itemDone(o) ? ' ✓' : '  ' + percent(o) + '%'), itemDone(o)])], text = all.join('|');
     if (text === chipText) return; chipText = text;
-    $('chips').replaceChildren(...R.corners.map((c, i) => { const e = document.createElement('span'); e.textContent = text.split('|')[i]; if (isDone(c)) e.className = 'ok'; return e; }));
+    $('chips').replaceChildren(...all.map(([label, ok]) => { const e = document.createElement('span'); e.textContent = label; if (ok) e.className = 'ok'; return e; }));
   }
   $('marks').replaceChildren(); buttons();
 
@@ -344,19 +393,51 @@ async function record(R) {
       out.push(svg('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: colour('low') }), svg('line', { x1: b[0], y1: b[1], x2: d[0], y2: d[1], stroke: colour('high', 'top') }));
       const label = svg('text', { x: a[0], y: a[1] + 24 }); label.textContent = c.n + (isDone(c) ? ' ✓' : ''); out.push(label);
     }
+    for (const o of R.items) {    // a ring around the item; each part turns green when that side has been filmed
+      const n = 360 / CFG.itemStep, at = k => { const a = k * CFG.itemStep * Math.PI / 180; return screen([o.at[0] + 0.6 * Math.sin(a), o.at[1], o.at[2] + 0.6 * Math.cos(a)]); };
+      for (let k = 0; k < n; k++) { const a = at(k), b = at(k + 1); if (a && b) out.push(svg('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: itemDone(o) || o.sides.has(k) ? '#4cd98a' : '#ffb74d' })); }
+      const m = screen(o.at); if (m) { const label = svg('text', { x: m[0], y: m[1] + 7 }); label.textContent = o.n + (itemDone(o) ? ' ✓' : ''); out.push(label); }
+    }
     $('marks').replaceChildren(...out);
   }
-  function nextStep(M, P) {       // what to do for the first unfinished corner
-    if (!R.corners.length) return 'Good. Aim at a corner and tap Mark corner';
-    const c = R.corners.find(o => !isDone(o)); if (!c) return R.ceiling === null ? 'Corners done. Aim at the top of one and tap Mark ceiling' : 'All marked corners done. Mark more, or finish where you started';
-    const [x, , z] = toCamera(M, [c.at[0], M[13], c.at[2]]);
-    if (z > -0.3 || Math.abs(P[0] * x / -z) > 0.9) return 'Good. Corner ' + c.n + ' is to your ' + (x < 0 ? 'left' : 'right');
+  function drawMap(M) {           // from above, turned so that up is where the phone points; the phone is in the middle
+    const c = $('map'), g = c.getContext('2d'), S = c.width, ex = M[12], ez = M[14], f = Math.hypot(M[8], M[10]) || 1, fx = -M[8] / f, fz = -M[10] / f;
+    let far = 2.5; const pts = [...R.path.map(q => [q[1], q[3]]), ...R.corners.map(o => [o.at[0], o.at[2]]), ...R.items.map(o => [o.at[0], o.at[2]])];
+    for (const [x, z] of pts) far = Math.max(far, Math.hypot(x - ex, z - ez) + 0.5);
+    const k = S / 2 / Math.min(far, 10), to = (x, z) => { const dx = x - ex, dz = z - ez; return [S / 2 + (dz * fx - dx * fz) * k, S / 2 - (dx * fx + dz * fz) * k]; };
+    g.clearRect(0, 0, S, S); const cell = CFG.mapCell, h = cell / 2;
+    for (const [key, sides] of R.seen) {
+      const [i, j] = key.split(',').map(Number); g.fillStyle = sides.size > 1 ? 'rgba(76,217,138,.55)' : 'rgba(255,183,77,.45)'; g.beginPath();
+      for (const [a, b] of [[-h, -h], [h, -h], [h, h], [-h, h]]) g.lineTo(...to(i * cell + a, j * cell + b)); g.fill();
+    }
+    g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); for (const q of R.path) g.lineTo(...to(q[1], q[3])); g.stroke();
+    g.font = '700 22px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    for (const [o, ok] of [...R.corners.map(o => [o, isDone(o)]), ...R.items.map(o => [o, itemDone(o)])]) {
+      const [x, y] = to(o.at[0], o.at[2]); g.fillStyle = ok ? '#0f5e38' : '#8a5600'; g.strokeStyle = '#fff'; g.lineWidth = 2; g.beginPath(); g.arc(x, y, 15, 0, 7); g.fill(); g.stroke(); g.fillStyle = '#fff'; g.fillText(o.n, x, y + 1);
+    }
+    g.fillStyle = '#6fa8ff'; g.strokeStyle = '#fff'; g.lineWidth = 2; g.beginPath(); g.moveTo(S / 2, S / 2 - 16); g.lineTo(S / 2 + 11, S / 2 + 11); g.lineTo(S / 2 - 11, S / 2 + 11); g.closePath(); g.fill(); g.stroke();
+  }
+  function nextStep(M, P) {       // what to do for an unfinished mark: the one nearest the middle of the view, otherwise the first one
+    if (asking) return 'Item ' + asking.n + ': answer the question below';
+    if (!R.corners.length && !R.items.length) return 'Good. Aim at a corner or a big item and mark it';
+    const todo = [...R.corners.filter(c => !isDone(c)), ...R.items.filter(o => !itemDone(o))];
+    if (!todo.length) return R.corners.length && R.ceiling === null ? 'All marks done. Aim at the top of a corner and tap Mark ceiling' : 'All marks done. Mark more, or finish where you started';
+    const side = o => { const [x, , z] = toCamera(M, [o.at[0], M[13], o.at[2]]); return { x, off: z > -0.3 ? Infinity : Math.abs(P[0] * x / -z) }; };
+    const c = todo.reduce((best, o) => side(o).off < Math.min(0.9, side(best).off) ? o : best), { x, off: away } = side(c), name = (c.sides ? 'tem ' : 'orner ') + c.n;
+    if (away > 0.9) return 'Good. ' + (c.sides ? 'I' : 'C') + name + ' is to your ' + (x < 0 ? 'left' : 'right');
+    if (c.sides) {
+      if (Math.hypot(M[12] - c.at[0], M[14] - c.at[2]) > CFG.itemRange) return 'Go closer to item ' + c.n;
+      if (!sees({ cameraToWorld: M, w: 1, h: 1, fx: P[0] / 2, fy: P[5] / 2, cx: (1 - P[8]) / 2, cy: (1 + P[9]) / 2 }, c.at)) return 'Item ' + c.n + ': tilt until the ring is in view';
+      if (c.wall) return 'Item ' + c.n + ': keep it in view, film it from the left, front and right';
+      const n = 360 / CFG.itemStep, now = sideOf(M, c.at, CFG.itemStep); let k = 0; while (k < n / 2 && c.sides.has((now + k) % n) && c.sides.has((now - k + n) % n)) k++;
+      return 'Item ' + c.n + ': keep it in view, walk around it to the ' + (c.sides.has((now + k) % n) ? 'left' : 'right');
+    }
     const up = Math.min(...partsOf(c).slice(1).map(k => c[k].length));
     if (up < CFG.cornerViews && up < c.low.length) return 'Corner ' + c.n + ': tilt up a little, step sideways';
     if (c.low.length < CFG.cornerViews && c.low.length < up) return 'Corner ' + c.n + ': tilt down a little, step sideways';
     return 'Good. Keep corner ' + c.n + ' in view, step sideways';
   }
-  document.documentElement.className = 'ar'; $('overlay').style.display = 'block'; $('count').textContent = ''; setHint('Point at the floor and move slowly', '');
+  document.documentElement.className = 'ar'; $('overlay').style.display = 'block'; $('count').textContent = ''; $('map').getContext('2d').clearRect(0, 0, 280, 280); setHint('Point at the floor and move slowly', '');
   const opened = performance.now();
 
   function warn(kind) { if (warned !== kind) { warned = kind; if (kind in R.warnings) R.warnings[kind]++; } }
@@ -393,6 +474,7 @@ async function record(R) {
     if (hits) for (const h of frame.getHitTestResults(hits)) {
       const m = h.getPose(space)?.transform.matrix;
       if (m && m[5] > 0.95 && pos[1] - m[13] > 0.7) { floorSeen.push(m[13]); if (floorSeen.length > 600) floorSeen.splice(0, 100); }
+      if (m && m[5] > 0.95 && R.floorY !== null && m[13] - R.floorY > 0.35 && m[13] - R.floorY < 1.3) surface = { y: m[13], now };
     }
     const floorY = floorSeen.length >= 10 ? pct(floorSeen, 0.05) : R.floorLevel ? 0 : R.path.length ? R.path[0][2] - 1.4 : pos[1] - 1.4;
     if (R.floorY === null || Math.abs(floorY - R.floorY) > 0.03) { R.floorY = floorY; refresh(R); }
@@ -401,7 +483,7 @@ async function record(R) {
     const ray = [PM[8] / PM[0], PM[9] / PM[5], -1], len = Math.hypot(...ray), dir = [0, 1, 2].map(i => (M[i] * ray[0] + M[4 + i] * ray[1] + M[8 + i] * ray[2]) / len);
     const reach = dir[1] < -0.05 ? (R.floorY - M[13]) / dir[1] : Infinity;
     look = { from: [M[12], M[13], M[14]], dir }; aim = reach > 0.3 && reach < CFG.cornerRange ? look : null;
-    $('aim').className = aim || topCorner() ? '' : 'off'; drawPosts(M, PM); drawChips();
+    $('aim').className = aim || itemAim() || topCorner() ? '' : 'off'; drawPosts(M, PM); drawChips(); if (now - mapAt > 200) { mapAt = now; drawMap(M); }
 
     // guidance
     recent.push({ now, pos, rot }); while (now - recent[0].now > CFG.spinMs) recent.shift();
@@ -468,7 +550,8 @@ function finish(R) {
     sharpness: { p10: Math.round(pct(sharp, 0.1)), median: Math.round(pct(sharp, 0.5)), p90: Math.round(pct(sharp, 0.9)) }, 
     detail: { p10: share(R.photos.map(p => p.detail), 0.1), median: share(R.photos.map(p => p.detail), 0.5) }, burnt: { median: share(R.photos.map(p => p.burnt), 0.5), p90: share(R.photos.map(p => p.burnt), 0.9) },
     brightness: { p10: Math.round(pct(R.photos.map(p => p.bright), 0.1)), median: Math.round(pct(R.photos.map(p => p.bright), 0.5)) },
-    floorY: R.floorY === null ? null : r3(R.floorY), ceilingMetres: R.ceiling === null ? null : r3(R.ceiling), ceilingSpread: R.ceiling === null ? null : r3(R.ceilingSpread), corners: R.corners.map(c => ({ n: c.n, at: c.at.map(r3), lowViews: c.low.length, highViews: c.high.length, topViews: partsOf(c).includes('top') ? c.top.length : null, ceiling: c.topRay ? r3(heightAt(c, c.topRay, R.floorY)) : null, done: isDone(c) })), errors: R.errors
+    floorY: R.floorY === null ? null : r3(R.floorY), ceilingMetres: R.ceiling === null ? null : r3(R.ceiling), ceilingSpread: R.ceiling === null ? null : r3(R.ceilingSpread), corners: R.corners.map(c => ({ n: c.n, at: c.at.map(r3), lowViews: c.low.length, highViews: c.high.length, topViews: partsOf(c).includes('top') ? c.top.length : null, ceiling: c.topRay ? r3(heightAt(c, c.topRay, R.floorY)) : null, done: isDone(c) })),
+    items: R.items.map(o => ({ n: o.n, at: o.at.map(r3), againstWall: o.wall, sides: o.sides.size, needed: needOf(o), done: itemDone(o) })), errors: R.errors
   };
   $('go').disabled = false; $('go').textContent = 'Record again'; $('done').hidden = false;
   $('out').value = JSON.stringify(R.report, null, 1);
@@ -477,6 +560,7 @@ function finish(R) {
   $('summary').textContent = R.startupSeconds === undefined ? 'The phone never found its position, so recording did not start. Try again with more light, pointing at a floor or wall with some pattern on it.' : n + ' photos in ' + Math.round(R.seconds) + ' s, ' + R.report.walkedMetres + ' m walked, ' + R.report.megabytes + ' MB. '
     + (lost ? 'Tracking was lost for ' + lost.toFixed(1) + ' s in total. ' : 'Tracking was never lost. ')
     + (R.corners.length ? R.corners.filter(isDone).length + ' of ' + R.corners.length + ' marked corners done. ' : 'No corners were marked. ')
+    + (R.items.length ? R.items.filter(itemDone).length + ' of ' + R.items.length + ' marked items done. ' : 'No items were marked. ')
     + (R.ceiling === null ? '' : 'Ceiling height about ' + R.ceiling.toFixed(2) + ' m' + (R.ceilingSpread > CFG.ceilingSpread ? ', but the marks differ by ' + Math.round(R.ceilingSpread * 100) + ' cm' : '') + '. ')
     + (n < 40 ? 'That is few photos for a room: walk a longer path next time.' : '');
   $('save').disabled = !n;
