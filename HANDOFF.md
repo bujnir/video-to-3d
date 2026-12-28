@@ -35,13 +35,15 @@ on this model is confirmed working (see the test result below).
 
 ## Next steps
 
-1. Recording prototype (WebXR page): save full-size frames and the camera path while filming, with
-   "slow down" and "tracking lost" warnings. Output is a .zip of photos that `app/pipeline.py` already accepts.
-2. Film one room with it and run the .zip through the pipeline. Check frame sharpness and whether COLMAP places the frames.
+1. Done: room recorder, `capture/index.html` (live at https://bujnir.github.io/video-to-3d/capture/), with corner and
+   ceiling marks. Its .zip holds the photos and `capture.json` (camera path, lens values, marks).
+2. Done 2026-12-28: first real recording (233 photos, 128 s, tracking lost for 0.05 s). COLMAP on the photos alone placed
+   61 of 233 in 7 pieces; `2_camera_poses/sfm_from_path.py`, which starts from the phone path, placed 226 in one piece
+   (0.74 px, cameras moved 3 cm from the phone path, median). Photos were soft in evening light. Next: train the full model.
 3. If the 3D result is good, add the floor-plan coverage view and build it into the Flask app (`app/server.py`).
    If not, use the AR session for guidance only and film normal video on a second pass, or go native (ARCore, Kotlin).
-4. Feed the saved camera path into the pipeline for scale, gravity and COLMAP pose priors
-   (this also covers item 1 of the review list below).
+4. Done: `app/pipeline.py` uses the camera path when the .zip has one, and falls back to photos alone if it fails.
+   Gravity is only kept in the camera model (`cameras/`); the later steps still find "up" themselves.
 
 ## Repo review: suggested improvements (Claude's suggestions, none decided yet)
 

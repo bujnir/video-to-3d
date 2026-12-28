@@ -45,7 +45,7 @@ Without Docker, the same in one command: `pip install -r requirements.txt flask`
 | Folder | Code | Output |
 | --- | --- | --- |
 | `1_frames/` | `video_to_frames.py` (video → sharp frames), `download_data.py` (test photos instead), `viz_features.py` (step pictures for the page) | frames go to `work/img` |
-| `2_camera_poses/` | `sfm.py` (COLMAP: where each photo was taken + sparse 3D points), `export.py` (point cloud for the page) | `output/sparse_model/` (COLMAP model), `output/log.json` |
+| `2_camera_poses/` | `sfm.py` (COLMAP: where each photo was taken + sparse 3D points), `sfm_from_path.py` (same for a room recorder .zip: starts from the phone's AR path, result in metres), `export.py` (point cloud for the page) | `output/sparse_model/` (COLMAP model), `output/log.json` |
 | `3_gaussian_splat/` | `pack_for_gpu.py` (photos + COLMAP model → upload package, viewer cameras), `run_pod.py` (rent GPU, train, download, delete pod), `run_aws.py` (same on the AWS workstation), `pod_server.py`, `train_job.sh`, `ckpt_to_web.py`, `ckpt_to_splat.py`, `splat_to_ply.py`, `gs_normalize.py` | `output/` (held-out comparison renders, quality stats, fly-through video, settings) |
 | `4_surface/` | `splat_to_mesh.py` (depth fusion → smooth mesh), `mesh_to_web.py`, `export_desktop.py` | `output/room_surface_topography.glb` (height colours), `room_surface.obj`, `room_surface_full.ply`, previews |
 | `5_shapes/` | `blockout.py` (floor plane + walls + furniture boxes) | `output/room_blocks.dae` (SketchUp), `.glb`, `.obj`, `blocks.json`, plan image |
@@ -66,6 +66,7 @@ Without Docker, the same in one command: `pip install -r requirements.txt flask`
 | 5 Shapes | room shell + 63 boxes (sofa, armchair, tables with legs, cabinets) | seconds on CPU |
 
 All models are in relative units: photos alone have no scale. Add one known distance, IMU data, or a depth/LiDAR sensor to get real measurements.
+The exception is a .zip from the room recorder (`capture/`): its phone path gives the scale, and `report.json` has it as `metres_per_unit`.
 
 ## Running the steps one by one
 

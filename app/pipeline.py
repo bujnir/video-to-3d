@@ -2,7 +2,8 @@
 
 Usage:
   python app/pipeline.py INPUT --out OUTPUT_DIR [--name NAME] [--fps 2] [--steps 15000] [--width 1000]
-    INPUT   a video file (.mp4, .mov, ...), a folder of photos, or a .zip of photos
+    INPUT   a video file (.mp4, .mov, ...), a folder of photos, or a .zip of photos.
+            A .zip from the room recorder (capture/) also holds the phone's path, which is then used for the camera poses
     --fps   frames taken per second of video (2 is right for a slow walk-through)
     --steps GPU training steps: 7000 = quick preview, 15000 = standard, 30000 = best
     --gpu   runpod (default, rents a GPU) or aws (your gpu-compute workstation; run `gpu login` first)
@@ -80,17 +81,19 @@ def mb(p): return round(Path(p).stat().st_size / 1e6, 1)
 
 # ---------------------------------------------------------------- steps
 def frames():
-    img = work / 'img'
+    img, cap = work / 'img', work / 'capture.json'; cap.unlink(missing_ok=True)
     if src.is_dir() or src.suffix.lower() == '.zip':
         shutil.rmtree(img, ignore_errors=True); img.mkdir(parents=True)
         if src.is_dir():
             files = [p for p in sorted(src.iterdir()) if p.suffix.lower() in ('.jpg', '.jpeg', '.png')]
             for p in files: shutil.copy(p, img / p.name)
+            if (src / 'capture.json').is_file(): shutil.copy(src / 'capture.json', cap)
         else:
             with zipfile.ZipFile(src) as z:
                 for n in z.namelist():
                     if n.lower().endswith(('.jpg', '.jpeg', '.png')) and not n.startswith('__MACOSX'):
                         (img / Path(n).name).write_bytes(z.read(n))
+                    elif n == 'capture.json': cap.write_bytes(z.read(n))
         # same size for all photos keeps COLMAP and the GPU step simple
         from PIL import Image
         for p in img.iterdir():
@@ -106,10 +109,26 @@ def frames():
         raise RuntimeError(f'Only {n} usable frames. Use a longer video or a higher --fps (frames per second).')
 
 
+def has_path():
+    try: return json.load(open(work / 'capture.json')).get('format') == 'room-capture'
+    except (OSError, ValueError): return False
+
+
 def poses():
-    n = len(list((work / 'img').glob('*.jpg')))
-    run([PY, '2_camera_poses/sfm.py', work, 'exhaustive' if n <= 150 else 'sequential'], env_extra={'GLOG_minloglevel': '1'})  # COLMAP: warnings only
-    lg = json.load(open(work / 'sfm' / 'log.json'))
+    n = len(list((work / 'img').glob('*.jpg'))); quiet = {'GLOG_minloglevel': '1'}  # COLMAP: warnings only
+    lg = None
+    if has_path():
+        log('    room recorder file: starting from the path the phone saved')
+        try:
+            run([PY, '2_camera_poses/sfm_from_path.py', work], env_extra=quiet)
+            lg = json.load(open(work / 'sfm' / 'log.json'))
+        except RuntimeError as e:
+            log(f'    {e}')
+        if lg is None or lg['reg_images'] < max(10, 0.4 * n):
+            log('    the phone path did not work here; using the photos alone'); lg = None
+    if lg is None:
+        run([PY, '2_camera_poses/sfm.py', work, 'exhaustive' if n <= 150 else 'sequential'], env_extra=quiet)
+        lg = json.load(open(work / 'sfm' / 'log.json'))
     log(f"    {lg['reg_images']} of {n} frames placed, {lg['points3D']:,} 3D points")
     if lg['reg_images'] < max(10, 0.4 * n):
         raise RuntimeError(f"COLMAP could only place {lg['reg_images']} of {n} frames. Usual causes: motion blur, too fast "
@@ -223,7 +242,9 @@ def package():
               open(v / 'splat_stats.json', 'w'))
     json.dump({'triangles': web_info['triangles'], 'vertices': web_info['vertices'], 'minutes': timings.get(STEPS[4])}, open(v / 'mesh_stats.json', 'w'))
 
-    stats = {'frames_used': sfm.get('images'), 'cameras_solved': sfm['reg_images'], 'points3D': sfm['points3D'],
+    # with the recorder's path the camera model is in metres; the other models are scaled by the splat trainer
+    m_per_unit = round(1 / json.load(open(gi / 'world_transform.json'))['scale'], 4) if sfm.get('units') == 'metres' else None
+    stats = {'metres_per_unit': m_per_unit, 'frames_used': sfm.get('images'), 'cameras_solved': sfm['reg_images'], 'points3D': sfm['points3D'],
              'splats': conv['splats_total'], 'psnr': round(val['psnr'], 1), 'ssim': round(val['ssim'], 3),
              'surface_triangles': web_info['triangles'], 'shape_boxes': blk['boxes'], 'shape_objects': blk['objects'],
              'features_found': feat['summary'] if feat else None}
@@ -251,6 +272,7 @@ def package():
         lines += [f"  {it['path']:<34} {it['mb']:>7} MB  {it['what']}" for it in g['items']]; lines.append('')
     lines += ['cameras/colmap/  COLMAP model (cameras.bin, images.bin, points3D.bin)',
               'splat/quality_renders/  real frame | model render, for frames held out of training', '',
+              f'cameras/ is in metres. In all other models 1 unit = {m_per_unit} m: scale them by that number for real sizes.' if m_per_unit else
               'All models are in relative units. Add one known distance, IMU data or a depth sensor for real measurements.']
     (out / 'README.txt').write_text('\n'.join(lines) + '\n')
     zp = out / f'{name}.zip'
