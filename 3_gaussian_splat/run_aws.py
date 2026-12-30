@@ -1,6 +1,6 @@
 """Train a Gaussian splat on your AWS GPU workstation (the team's gpu-compute setup), like run_pod.py.
 
-Usage:  python run_aws.py data.tgz out_dir [steps] [--features features.json] [--fixed-colours]
+Usage:  python run_aws.py data.tgz out_dir [steps] [--features features.json] [--fixed-colours] [--dmap dmap_out_dir]
   Same arguments and the same results as run_pod.py (results.tgz + gpu_run.json), so the rest of
   the pipeline does not care which one ran.
 Needs the `gpu` command from gpu-compute, set up once (`gpu setup`), and a login from the last 12 h:
@@ -70,7 +70,7 @@ def status():
     return (state.group(1) if state else '?'), (itype.group(2) if itype else '?'), (itype.group(1) if itype else '?')
 
 
-def main(data_tgz, out_dir, steps=15000, features=None, fixed=False):
+def main(data_tgz, out_dir, steps=15000, features=None, fixed=False, dmap=None):
     os.makedirs(out_dir, exist_ok=True)
     t0 = time.time()
     state, itype, iid = status()
@@ -130,6 +130,12 @@ def main(data_tgz, out_dir, steps=15000, features=None, fixed=False):
         print('downloading results', flush=True)
         scp(f'{HOST}:{REMOTE}/results.tgz', os.path.join(out_dir, 'results.tgz'))
         ok = True
+        if dmap:  # while the machine is on; the trained model is already safe, so a DMap failure is only reported
+            try:
+                import run_dmap
+                run_dmap.job(data_tgz, dmap)
+            except Exception as e:
+                print(f'DMAP_FAILED: {e}', flush=True)
     finally:
         if not ok and t_run:  # cancelled or failed: do not leave a job running on the GPU
             try: ssh(f'docker rm -f {CONTAINER}', timeout=60, tries=1)
@@ -153,6 +159,9 @@ if __name__ == '__main__':
     a = sys.argv[1:]; feat = None
     fixed = '--fixed-colours' in a  # one colour per splat, whatever the viewing angle
     if fixed: a.remove('--fixed-colours')
+    dmap = None
+    if '--dmap' in a:
+        k = a.index('--dmap'); dmap = a[k + 1]; del a[k:k + 2]
     if '--features' in a:
         k = a.index('--features'); feat = a[k + 1]; del a[k:k + 2]
-    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat, fixed)
+    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat, fixed, dmap)
