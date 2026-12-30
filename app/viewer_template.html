@@ -737,8 +737,9 @@ onmessage = (e) => {
     const cp = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
     sun.position.copy(cp).add(new THREE.Vector3(...(frame ? frame.n : [0, 0, 1])).multiplyScalar(2));
     if (frame){ // hide walls that stand between the camera and the room
-      const rx = cp.dot(frame.ax), rz = cp.dot(frame.az), [x0, x1, z0, z1] = frame.room;
-      walls.forEach(w => { w.visible = !((w.userData.side === 'x0' && rx < x0) || (w.userData.side === 'x1' && rx > x1) || (w.userData.side === 'z0' && rz < z0) || (w.userData.side === 'z1' && rz > z1)); });
+      const rx = cp.dot(frame.ax), rz = cp.dot(frame.az), cells = frame.cells || [frame.room];
+      const indoors = cells.some(c => rx > c[0] && rx < c[1] && rz > c[2] && rz < c[3]);
+      walls.forEach(w => { const q = w.userData.box, s = w.userData.side; w.visible = indoors || !((s === 'x0' && rx < q.x1) || (s === 'x1' && rx > q.x0) || (s === 'z0' && rz < q.z1) || (s === 'z1' && rz > q.z0)); });
     }
     const photo = mix < 0.6 ? 1 : 1 - (mix - 0.6) / 0.4;
     splatCanvas.style.opacity = photo;
@@ -759,8 +760,8 @@ onmessage = (e) => {
       const g = new THREE.BoxGeometry(x.x1 - x.x0, x.y1 - x.y0, x.z1 - x.z0);
       const mesh = new THREE.Mesh(g, matFor(x.kind));
       mesh.position.set((x.x0 + x.x1) / 2, (x.y0 + x.y1) / 2, (x.z0 + x.z1) / 2);
-      mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(g), edgeMat));
-      if (x.kind === 'wall'){ mesh.userData.side = x.side; walls.push(mesh); }
+      if (x.kind !== 'floor') mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(g), edgeMat));  // floor pieces are one floor: no lines between them
+      if (x.kind === 'wall'){ mesh.userData.side = x.side; mesh.userData.box = x; walls.push(mesh); }
       group.add(mesh);
     });
     document.querySelectorAll('[data-b]').forEach(el => { const v = {boxes: b.boxes.length, objects: new Set(b.boxes.filter(x => x.obj).map(x => x.obj)).size}[el.dataset.b]; if (v !== undefined) el.textContent = v; });

@@ -6,8 +6,8 @@ Steps:
   2. top-down height map of the room (0.03 model-unit cells), small gaps filled
   3. heights snapped to 5 cm levels, speckles removed, each flat region becomes one
      outline polygon (simplified, so stair-steps turn into straight edges)
-  4. every region is extruded from the floor to its height; tall regions become walls
-     with one common height; the whole footprint gets a floor slab
+  4. every region is extruded from the floor to its height; the walls follow the room's
+     real outline (outline.py), or a rectangle when the surface shows too little wall
 Outputs: blocks.json (for the web viewer, with the transform back to splat space),
          room_blocks.glb / .dae / .obj (Y up, floor at 0), blocks_top.png (check image)
 """
@@ -72,15 +72,36 @@ rx0, rx1 = np.percentile(X[hi_pts], [1, 99]); rz0, rz1 = np.percentile(Z[hi_pts]
 near_edge = hi_pts & ((np.minimum(X - rx0, rx1 - X) < 0.08) | (np.minimum(Z - rz0, rz1 - Z) < 0.08))
 wall_h = float(np.percentile(Y[near_edge], 90))
 T = 0.04  # wall thickness (model units)
-shapes = [dict(kind='floor', x0=rx0 - T, x1=rx1 + T, z0=rz0 - T, z1=rz1 + T, y0=-0.03, y1=0.0)]
-shapes += [dict(kind='wall', x0=rx0 - T, x1=rx1 + T, z0=rz0 - T, z1=rz0, y0=0, y1=wall_h, side='z0'),
-           dict(kind='wall', x0=rx0 - T, x1=rx1 + T, z0=rz1, z1=rz1 + T, y0=0, y1=wall_h, side='z1'),
-           dict(kind='wall', x0=rx0 - T, x1=rx0, z0=rz0, z1=rz1, y0=0, y1=wall_h, side='x0'),
-           dict(kind='wall', x0=rx1, x1=rx1 + T, z0=rz0, z1=rz1, y0=0, y1=wall_h, side='x1')]
+# the real outline (L shapes, niches) where the surface shows enough wall; otherwise the rectangle
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ol = None
+if all(k in view for k in ('cams', 'fx', 'w', 'h')):
+    try:
+        import outline
+        ol = outline.find(m, P, N, view, ax, n, az, d, ytop)
+    except Exception as e: print('outline failed, using a rectangle:', e)
+if ol: print(f"outline: {len(ol['walls'])} walls, {ol['seen']:.0%} backed by the surface, {ol['cams_inside']:.0%} of the cameras inside")
+if ol and (ol['seen'] < 0.4 or ol['cams_inside'] < 0.95): print('outline not trusted, using a rectangle'); ol = None
+if ol: rooms, walls = ol['cells'], ol['walls']
+else:
+    rooms = [[rx0, rx1, rz0, rz1]]
+    walls = [dict(side=s_, at=at, a=a_, b=b_, inner_a=False, inner_b=False) for s_, at, a_, b_ in
+             (('z0', rz0, rx0, rx1), ('z1', rz1, rx0, rx1), ('x0', rx0, rz0, rz1), ('x1', rx1, rz0, rz1))]
+rooms = [[float(v) for v in c] for c in rooms]
+rx0, rz0 = min(c[0] for c in rooms), min(c[2] for c in rooms); rx1, rz1 = max(c[1] for c in rooms), max(c[3] for c in rooms)
+shapes = [dict(kind='floor', x0=c[0], x1=c[1], z0=c[2], z1=c[3], y0=-0.03, y1=0.0) for c in rooms]
+for w in walls:                    # z walls run through the outer corners, x walls stop at them
+    at, a_, b_, sd = float(w['at']), float(w['a']), float(w['b']), w['side']
+    lo_, hi_ = (at - T, at) if sd[1] == '0' else (at, at + T)
+    if sd[0] == 'z': box_ = dict(x0=a_ - (0 if w['inner_a'] else T), x1=b_ + (0 if w['inner_b'] else T), z0=lo_, z1=hi_)
+    else: box_ = dict(x0=lo_, x1=hi_, z0=a_ + (T if w['inner_a'] else 0), z1=b_ - (T if w['inner_b'] else 0))
+    shapes.append(dict(kind='wall', **box_, y0=0, y1=wall_h, side=sd, **({'seen': round(float(w['seen']), 2)} if 'seen' in w else {})))
 
 # ---- 4. furniture: objects in the height map -> a few axis-aligned boxes each
 gx = x0 + (np.arange(W) + 0.5) * CELL; gz = z0 + (np.arange(H) + 0.5) * CELL
-inside = (gz[:, None] > rz0 + 0.03) & (gz[:, None] < rz1 - 0.03) & (gx[None] > rx0 + 0.03) & (gx[None] < rx1 - 0.03)
+inside = np.zeros((H, W), bool)
+for c in rooms: inside |= (gz[:, None] > c[2]) & (gz[:, None] < c[3]) & (gx[None] > c[0]) & (gx[None] < c[1])
+inside = ndimage.binary_erosion(inside, np.ones((3, 3)), iterations=2 if ol else 1)      # keep clear of the walls themselves
 floor_seen = np.zeros((H, W), bool); low = Yk < 0.025; floor_seen[zi[low], xi[low]] = True
 Hf = np.nan_to_num(Hs, nan=0.0)
 obj = inside & (Hf > 0.07) & (Hf < 0.8 * wall_h)
@@ -129,6 +150,7 @@ for j in range(1, k + 1):
                     shapes.append(dict(kind='leg', obj=n_obj, x0=cx, x1=cx + lg, z0=cz, z1=cz + lg, y0=0.0, y1=top - th_))
             else:
                 shapes.append(bx)
+area = sum((c[1] - c[0]) * (c[3] - c[2]) for c in rooms)
 print(f'room {rx1 - rx0:.2f} x {rz1 - rz0:.2f}, wall height {wall_h:.2f}; {n_obj} objects, '
       + ', '.join(f"{t} {sum(s['kind'] == t for s in shapes)}" for t in ('wall', 'block', 'table', 'leg')))
 
@@ -136,7 +158,7 @@ print(f'room {rx1 - rx0:.2f} x {rz1 - rz0:.2f}, wall height {wall_h:.2f}; {n_obj
 r4 = lambda v: round(float(v), 4)
 web = {'note': 'room frame: x along a wall, y up from the floor, z across; splat space = x*ax + (y - d)*n + z*az',
        'ax': ax.round(6).tolist(), 'n': n.round(6).tolist(), 'az': az.round(6).tolist(), 'd': r4(d),
-       'room': [r4(rx0), r4(rx1), r4(rz0), r4(rz1)], 'wall_h': r4(wall_h),
+       'room': [r4(rx0), r4(rx1), r4(rz0), r4(rz1)], 'cells': [[r4(v) for v in c] for c in rooms], 'wall_h': r4(wall_h),
        'boxes': [{**{k2: (r4(v) if isinstance(v, float) else v) for k2, v in sh.items()}} for sh in shapes]}
 json.dump(web, open(f'{out}/blocks.json', 'w'), separators=(',', ':'))
 json.dump({'ax': web['ax'], 'n': web['n'], 'az': web['az'], 'd': web['d']}, open(f'{out}/room_frame.json', 'w'))
@@ -160,8 +182,8 @@ fig, a = plt.subplots(figsize=(14, 6))
 a.scatter(X[::25], Z[::25], s=0.2, c='#bbb')
 for sh in sorted(shapes, key=lambda s: s['y1']):
     c = {'floor': '#e8e4dc', 'wall': '#555'}.get(sh['kind'], plt.cm.viridis(min(sh['y1'] / wall_h, 1)))
-    a.add_patch(plt.Rectangle((sh['x0'], sh['z0']), sh['x1'] - sh['x0'], sh['z1'] - sh['z0'], fc=c, ec='k', lw=0.6, alpha=0.9 if sh['kind'] != 'floor' else 0.4))
+    a.add_patch(plt.Rectangle((sh['x0'], sh['z0']), sh['x1'] - sh['x0'], sh['z1'] - sh['z0'], fc=c, ec='k', lw=0.6, hatch='//' if sh.get('seen', 1) < 0.5 else None, alpha=0.9 if sh['kind'] != 'floor' else 0.4))
     if sh['kind'] in ('block', 'table'): a.text(sh['x0'], sh['z0'], f"{sh['y1']:.2f}", fontsize=6)
-a.set_aspect('equal'); a.autoscale(); a.set_title('block model, plan view (colour = height)'); plt.tight_layout(); plt.savefig(f'{out}/blocks_top.png', dpi=90)
-stats = {'objects': n_obj, 'boxes': len(shapes), 'room': web['room'], 'wall_h': web['wall_h'], 'floor_tilt_deg': round(float(np.degrees(np.arccos(n @ up))), 2)}
+a.set_aspect('equal'); a.autoscale(); a.set_title('block model, plan view (colour = height; striped walls = mostly guessed)'); plt.tight_layout(); plt.savefig(f'{out}/blocks_top.png', dpi=90)
+stats = {'objects': n_obj, 'boxes': len(shapes), 'room': web['room'], 'wall_h': web['wall_h'], 'floor_area': r4(area), 'outline_walls': len(walls), 'outline_seen': r4(ol['seen']) if ol else None, 'floor_tilt_deg': round(float(np.degrees(np.arccos(n @ up))), 2)}
 json.dump(stats, open(f'{out}/blocks_stats.json', 'w')); print(stats)
