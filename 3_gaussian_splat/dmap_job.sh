@@ -1,5 +1,5 @@
 # DMap on the GPU machine: photos + known camera intrinsics -> a distance map per photo (results.tgz).
-# Runs in the same Docker image as train_job.sh, started by run_dmap.py; the current folder holds data.tgz.
+# Runs in the same Docker image as train_job.sh, started by run_dense.py; the current folder holds data.tgz.
 # Everything it installs stays in this folder (own Python 3.12, PyTorch and model weights, ~6 min the first time).
 # LICENCE: DMap's code is Apache-2.0, but the Pi4 weights and DMap's matcher for it are CC BY-NC 4.0: non-commercial only.
 set -euo pipefail

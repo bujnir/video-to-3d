@@ -7,8 +7,9 @@ Usage:
     --fps   frames taken per second of video (2 is right for a slow walk-through)
     --steps GPU training steps: 7000 = quick preview, 15000 = standard, 30000 = best
     --fixed-colours  one colour per splat, so the web viewer looks like the trained model (shiny things look flatter)
-    --surface  splat (default: from the trained model) or dmap (from DMap's distance maps: fuller walls and floors, but
-            its model weights are for NON-COMMERCIAL use only; needs --gpu aws)
+    --surface  splat (default: from the trained model) or, for fuller walls and floors (needs --gpu aws),
+            mapanything (distance maps from MapAnything, Apache-2.0) or dmap (from DMap; its model weights are for
+            NON-COMMERCIAL use only)
     --gpu   runpod (default, rents a GPU) or aws (your gpu-compute workstation; run `gpu login` first)
   The RunPod key is read from the RUNPOD_API_KEY environment variable and is only passed to
   the GPU step; it is never written to disk or to the logs.
@@ -38,11 +39,11 @@ ap.add_argument('--gpu', choices=['runpod', 'aws'], default=os.environ.get('GPU_
                 help='where to train: a rented RunPod GPU (needs RUNPOD_API_KEY) or your AWS GPU workstation (needs `gpu login`)')
 ap.add_argument('--no-features', action='store_true', help='skip step 6 (finding CCTV cameras and other features)')
 ap.add_argument('--fixed-colours', action='store_true', help='train one colour per splat instead of colours that change with the viewing angle')
-ap.add_argument('--surface', choices=['splat', 'dmap'], default='splat',
-                help='how to build the smooth surface; dmap uses model weights that are for non-commercial use only and needs --gpu aws')
+ap.add_argument('--surface', choices=['splat', 'mapanything', 'dmap'], default='splat',
+                help='how to build the smooth surface; mapanything and dmap need --gpu aws; dmap uses model weights that are for non-commercial use only')
 args = ap.parse_args()
-if args.surface == 'dmap' and args.gpu != 'aws' and not (args.resume and (Path(args.out) / '_work' / 'dmap' / 'results.tgz').exists()):
-    ap.error('--surface dmap needs --gpu aws')
+if args.surface != 'splat' and args.gpu != 'aws' and not (args.resume and (Path(args.out) / '_work' / args.surface / 'results.tgz').exists()):
+    ap.error(f'--surface {args.surface} needs --gpu aws')
 
 src = Path(args.input).resolve()
 out = Path(args.out).resolve(); out.mkdir(parents=True, exist_ok=True)
@@ -144,7 +145,7 @@ def poses():
 
 
 def pack():
-    shutil.rmtree(work / 'dmap', ignore_errors=True)  # distance maps of an earlier recording
+    for m in ('dmap', 'mapanything'): shutil.rmtree(work / m, ignore_errors=True)  # distance maps of an earlier recording
     run([PY, '3_gaussian_splat/pack_for_gpu.py', work, work / 'gpu_in'])
 
 
@@ -152,7 +153,7 @@ def gpu():
     feat = [] if args.no_features else ['--features', args.features]  # step 6a runs on the GPU too, while we have it
     if args.fixed_colours: feat.append('--fixed-colours')
     if args.gpu == 'aws':  # the team's AWS workstation (gpu-compute); same job, same results
-        run([PY, '3_gaussian_splat/run_aws.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat, *(['--dmap', work / 'dmap'] if args.surface == 'dmap' else [])])
+        run([PY, '3_gaussian_splat/run_aws.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat, *(['--dense', args.surface, work / args.surface] if args.surface != 'splat' else [])])
     else:
         if not os.environ.get('RUNPOD_API_KEY'):
             raise RuntimeError('No RunPod API key was given.')
@@ -162,21 +163,22 @@ def gpu():
     with gzip.open(res / 'room_full.splat.gz', 'rb') as f, open(res / 'room.splat', 'wb') as g: shutil.copyfileobj(f, g)
 
 
-def dmap_surface(view):
-    log('    DMap: its model weights are for non-commercial use only')
+def dense_surface(view):
+    m, label = args.surface, {'dmap': 'DMap', 'mapanything': 'MapAnything'}[args.surface]
+    if m == 'dmap': log('    DMap: its model weights are for non-commercial use only')
     try:
-        if not (work / 'dmap' / 'results.tgz').exists():  # a finished model, or DMap failed during the training session
-            if args.gpu != 'aws': raise RuntimeError('DMap needs --gpu aws')
-            run([PY, '3_gaussian_splat/run_dmap.py', work / 'gpu_in' / 'data.tgz', work / 'dmap'])
-        run([PY, '4_surface/dmap_to_mesh.py', work / 'dmap' / 'results.tgz', view, work / 'mesh'])
+        if not (work / m / 'results.tgz').exists():  # a finished model, or this failed during the training session
+            if args.gpu != 'aws': raise RuntimeError(f'{label} needs --gpu aws')
+            run([PY, '3_gaussian_splat/run_dense.py', m, work / 'gpu_in' / 'data.tgz', work / m])
+        run([PY, '4_surface/depth_to_mesh.py', work / m / 'results.tgz', view, work / 'mesh', '--method', m])
         return True
     except RuntimeError as e:
-        log(f'    {e}'); log('    DMap did not work here; building the surface from the trained model instead'); return False
+        log(f'    {e}'); log(f'    {label} did not work here; building the surface from the trained model instead'); return False
 
 
 def surface():
     view = work / 'gpu_in' / 'splat_view.json'
-    if not (args.surface == 'dmap' and dmap_surface(view)):
+    if args.surface == 'splat' or not dense_surface(view):
         run([PY, '4_surface/splat_to_mesh.py', work / 'gpu_out' / 'res' / 'room.splat', view, work / 'mesh', 0.011],
             env_extra={'DS': '2', 'RMAX': '2', 'MINW': '2', 'SMAX': '0.08', 'EDGE': '0.08', 'SMOOTH': '40', 'MAXVIEWS': '120'})
     (work / 'surface_choice').write_text(args.surface); (work / 'web').mkdir(exist_ok=True)

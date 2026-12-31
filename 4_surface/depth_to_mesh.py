@@ -1,7 +1,7 @@
-"""DMap distance maps -> smooth surface mesh, in the splat's coordinates (same outputs as splat_to_mesh.py).
+"""Distance maps from DMap or MapAnything -> smooth surface mesh, in the splat's coordinates (same outputs as splat_to_mesh.py).
 
-Usage: python dmap_to_mesh.py dmap_results.tgz splat_view.json out_dir [voxel]
-  1. line DMap's cameras up with the splat's cameras (one scale + rotation + shift)
+Usage: python depth_to_mesh.py results.tgz splat_view.json out_dir [voxel] [--method dmap|mapanything]
+  1. line the cameras of the distance maps up with the splat's cameras (one scale + rotation + shift)
   2. keep a distance only where at least 3 of the 14 nearest photos agree with it (within 3%)
   3. fuse all distance maps into one volume (Open3D VoxelBlockGrid) and extract the surface
   4. drop small loose pieces, smooth lightly
@@ -14,8 +14,10 @@ import open3d.core as oc
 from PIL import Image
 from scipy.ndimage import median_filter
 
-src, view_path, out = sys.argv[1:4]
-voxel = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0095
+a = sys.argv[1:]; method = 'dmap'
+if '--method' in a:
+    k = a.index('--method'); method = a[k + 1]; del a[k:k + 2]
+src, view_path, out = a[:3]; voxel = float(a[3]) if len(a) > 3 else 0.0095
 os.makedirs(out, exist_ok=True); t0 = time.time()
 view = json.load(open(view_path)); cams = {c['name']: c for c in view['cams']}
 
@@ -27,7 +29,7 @@ with tarfile.open(src) as t:
         elif m.name.endswith('poses.npz'): pz = np.load(io.BytesIO(t.extractfile(m).read()))
 names = [str(n) for n in pz['names']]; pose = dict(zip(names, pz['world_from_cam']))
 names = [n for n in names if n in cams and n in depth]
-if len(names) < max(10, 0.5 * len(cams)): sys.exit(f'DMap placed only {len(names)} of {len(cams)} photos')
+if len(names) < max(10, 0.5 * len(cams)): sys.exit(f'{method} placed only {len(names)} of {len(cams)} photos')
 A = np.array([pose[n][9:12] for n in names])
 B = np.array([-np.array(cams[n]['R']).reshape(3, 3).T @ np.array(cams[n]['t']) for n in names])
 def similarity(A, B):
@@ -38,8 +40,8 @@ c, Q, sh = similarity(A, B); err = np.linalg.norm(c * A @ Q.T + sh - B, axis=1)
 good = err <= max(3 * np.median(err), 1e-6)  # once more without the worst cameras
 c, Q, sh = similarity(A[good], B[good]); err = np.linalg.norm(c * A @ Q.T + sh - B, axis=1)
 spread = np.linalg.norm(B - B.mean(0), axis=1).max()
-print(f'{len(names)} photos; DMap and splat cameras differ by {np.median(err):.4f} (median, path size {spread:.2f})')
-if np.median(err) > 0.05 * spread: sys.exit('DMap\'s cameras do not line up with the splat')
+print(f'{len(names)} photos; {method} and splat cameras differ by {np.median(err):.4f} (median, path size {spread:.2f})')
+if np.median(err) > 0.05 * spread: sys.exit(f'the cameras from {method} do not line up with the splat')
 T, D = [], []
 for n in names:
     M = np.eye(4); M[:3, :3] = Q @ pose[n][:9].reshape(3, 3); M[:3, 3] = c * Q @ pose[n][9:12] + sh
@@ -80,6 +82,6 @@ mesh = mesh.filter_smooth_taubin(10)
 if len(mesh.triangles) > 800_000: mesh = mesh.simplify_quadric_decimation(800_000)
 mesh.remove_degenerate_triangles(); mesh.remove_unreferenced_vertices(); mesh.compute_vertex_normals()
 o3d.io.write_triangle_mesh(f'{out}/mesh.ply', mesh)
-stats = {'method': 'dmap', 'photos': len(names), 'confirmed': round(float(np.mean(agree)), 3), 'camera_difference': round(float(np.median(err)), 5), 'voxel': voxel,
+stats = {'method': method, 'photos': len(names), 'confirmed': round(float(np.mean(agree)), 3), 'camera_difference': round(float(np.median(err)), 5), 'voxel': voxel,
          'triangles_raw': n_raw, 'triangles': len(mesh.triangles), 'vertices': len(mesh.vertices), 'seconds': round(time.time() - t0)}
 json.dump(stats, open(f'{out}/mesh_stats.json', 'w')); print(stats)
