@@ -42,7 +42,7 @@
   #chips span { background:rgba(0,0,0,.7); border:2px solid #ffb74d; border-radius:9px; padding:4px 9px; font-weight:600; }
   #chips span.ok { background:rgba(16,94,56,.95); border-color:#7fe0a8; }
   #corners button { pointer-events:auto; margin:0; width:auto; padding:14px 10px; background:#fff; color:#111; border:2px solid #111; }
-  #mark, #item, #top, #undo, #free, #wall { flex:1 1 40%; }
+  #mark, #counter, #item, #top, #undo, #free, #wall { flex:1 1 40%; }
   #kind { flex:1 1 100%; background:rgba(0,0,0,.75); border-radius:10px; padding:8px 12px; font-weight:600; }
   #map { position:absolute; right:12px; top:156px; width:140px; height:140px; border-radius:12px; background:rgba(0,0,0,.65); }
   #stop { pointer-events:auto; width:auto; margin:0; background:#fff; color:#111; }
@@ -55,11 +55,12 @@
   <h2>How to film</h2>
   <ul>
     <li>Turn the lights on. Start by pointing at the floor and moving slowly.</li>
-    <li>Mark each corner: put the circle where the corner meets the floor and tap <b>Mark corner</b>. If furniture hides it, aim at where it would be.</li>
+    <li>Mark each corner: put the circle where the corner meets the floor and tap <b>Mark corner</b>.</li>
+    <li>If a kitchen counter or cupboard hides the bottom of the corner, put the circle where the walls meet the <b>counter top</b> and tap <b>Corner above counter</b>. Do it at each end of the counter, so the wall behind it gets filmed. Then mark the counter itself with <b>Mark item</b>.</li>
     <li>Mark the ceiling once: put the circle at the top of a corner you have marked, where the walls meet the ceiling, and tap <b>Mark ceiling</b>. Doing it at two or three corners gives a better height.</li>
     <li>Mark each big item, such as a table, kitchen island, piano or couch: put the circle on the middle of it and tap <b>Mark item</b>. Then walk around it with the phone pointed <b>at it</b>. The ring around it turns green on the sides you have filmed.</li>
     <li>The small map turns with you: up is where the phone points. Green floor is filmed from two or more directions, amber from one, dark not yet. It cannot tell what furniture or walls hide.</li>
-    <li>Walk around the edge of the room, looking across to the far side. Each corner turns green when it has been filmed, from floor to ceiling, from 3 different places.</li>
+    <li>Walk around the edge of the room, looking across to the far side. Each corner turns green when it has been filmed, from the floor (or the counter) to the ceiling, from 3 different places.</li>
     <li>Avoid filling the view with plain white wall. Keep some floor, furniture or a door frame in the picture.</li>
     <li>Do not point straight at windows or lamps.</li>
     <li>Step sideways instead of turning on the spot.</li>
@@ -82,7 +83,7 @@
   <div id="aim"></div>
   <div id="hint">Starting…</div>
   <canvas id="map" width="280" height="280" aria-hidden="true"></canvas>
-  <div id="corners"><div id="chips"></div><div id="kind" hidden>Can you walk all the way around it?</div><button id="free" hidden>Yes, all around</button><button id="wall" hidden>No, against a wall</button><button id="mark">Mark corner</button><button id="item">Mark item</button><button id="top" hidden>Mark ceiling</button><button id="undo" hidden>Undo</button></div>
+  <div id="corners"><div id="chips"></div><div id="kind" hidden>Can you walk all the way around it?</div><button id="free" hidden>Yes, all around</button><button id="wall" hidden>No, against a wall</button><button id="mark">Mark corner</button><button id="counter">Corner above counter</button><button id="item">Mark item</button><button id="top" hidden>Mark ceiling</button><button id="undo" hidden>Undo</button></div>
   <div id="bar"><div id="count"></div><button id="stop">Stop</button></div>
 </div>
 
@@ -126,7 +127,7 @@ onmessage = e => {
 
 <script>
 'use strict';
-const VERSION = 'room-recorder v4';
+const VERSION = 'room-recorder v5';
 const CFG = {
   candidateMs: 110,       // how often a frame is read back for a sharpness check
   windowMs: 350,          // one photo per window at most...
@@ -142,6 +143,7 @@ const CFG = {
   cornerViews: 3, cornerDegrees: 7,        // a corner is done after this many views, this far apart as seen from the corner
   cornerLow: 0.3, cornerHigh: 2.0, cornerTop: 2.4,   // heights checked, and the post height until the ceiling is marked
   cornerRange: 8,         // metres
+  counterHeight: 0.91, counterRange: 4, counterLow: 0.2,   // metres: usual counter height unless the phone has found it, how close to be, and the lowest height checked above it
   ceilingMin: 1.8, ceilingMax: 7, ceilingAim: 8,     // believable heights in metres, and how close to the corner to aim, in degrees
   ceilingSpread: 0.2,     // metres between marks: above this they disagree
   itemHeight: 0.75,       // metres: assumed height of the point aimed at, unless the phone has found the item's top
@@ -161,7 +163,8 @@ const r3 = v => Math.round(v * 1000) / 1000;
 // ---------------------------------------------------------------- corners
 // A corner is stored as the aiming ray, so its place can be corrected when the floor height becomes better known.
 function place(c, floorY) {
-  const k = (floorY - c.from[1]) / c.dir[1]; c.at = [c.from[0] + c.dir[0] * k, floorY, c.from[2] + c.dir[2] * k];
+  const k = (floorY + c.h - c.from[1]) / c.dir[1];   // c.h: 0 on the floor, or the counter's height when a counter hides the floor
+  c.at = [c.from[0] + c.dir[0] * k, floorY, c.from[2] + c.dir[2] * k];
 }
 function toCamera(m, p) {   // world point to camera axes; m is a column-major camera-to-world matrix
   const d = [p[0] - m[12], p[1] - m[13], p[2] - m[14]];
@@ -178,7 +181,7 @@ function addView(c, photo) {
   if (away > CFG.cornerRange || away < 0.3 || m.speed > CFG.fastMetres || m.turn > CFG.fastDegrees || photo.burnt > CFG.burnt || photo.bright < CFG.dark) return;
   const from = Math.atan2(dx, dz) * 180 / Math.PI;
   for (const part of partsOf(c)) {
-    if (!sees(m, [c.at[0], c.at[1] + { low: CFG.cornerLow, high: CFG.cornerHigh, top: c.ceiling - 0.1 }[part], c.at[2]])) continue;
+    if (!sees(m, [c.at[0], c.at[1] + { low: c.h ? c.h + CFG.counterLow : CFG.cornerLow, high: CFG.cornerHigh, top: c.ceiling - 0.1 }[part], c.at[2]])) continue;
     if (c[part].every(a => Math.abs((a - from + 540) % 360 - 180) >= CFG.cornerDegrees)) c[part].push(from);
   }
 }
@@ -339,17 +342,25 @@ async function record(R) {
     if (left.length && performance.now() - stopAsked > 5000) { stopAsked = performance.now(); say('Not finished: ' + left.join(', ') + '. Tap Stop again to end anyway'); return; }
     session.end();
   };
-  $('mark').onclick = () => {
-    if (!aim) { say(t0 === null ? 'Wait until recording starts' : 'Aim the circle at the floor in the corner'); return; }
-    const c = { n: R.corners.length + 1, from: aim.from, dir: aim.dir, topRay: null }; place(c, R.floorY);
+  const raised = usual => surface && performance.now() - surface.now < 300 ? surface.y - R.floorY : usual;   // height of the surface under the circle, if the phone has found it
+  const counterAim = () => {   // where the circle meets the counter top
+    if (!look || t0 === null || look.dir[1] > -0.05) return null;
+    const c = { from: look.from, dir: look.dir, h: raised(CFG.counterHeight) }; place(c, R.floorY);
+    const away = Math.hypot(c.at[0] - c.from[0], c.at[2] - c.from[2]); return look.from[1] > R.floorY + c.h + 0.1 && away > 0.3 && away < CFG.counterRange ? c : null;
+  };
+  $('mark').onclick = () => addCorner(aim && { from: aim.from, dir: aim.dir, h: 0 }, 'Aim the circle at the floor in the corner');
+  $('counter').onclick = () => addCorner(counterAim(), 'Go closer and aim down at where the walls meet the counter top');
+  function addCorner(c, help) {
+    if (!c) { say(t0 === null ? 'Wait until recording starts' : help); return; }
+    Object.assign(c, { n: R.corners.length + 1, topRay: null }); place(c, R.floorY);
     const same = R.corners.find(o => Math.hypot(o.at[0] - c.at[0], o.at[2] - c.at[2]) < 0.4);
     if (same) { say('That is already corner ' + same.n); return; }
-    R.corners.push(c); refresh(R); say('Corner ' + c.n + ' marked');
+    R.corners.push(c); refresh(R); say('Corner ' + c.n + ' marked' + (c.h ? ' above the counter' : ''));
     undos.push(() => { R.corners.pop(); return 'Corner ' + c.n + ' removed'; }); buttons();
-  };
+  }
   const itemAim = () => {      // where the circle meets the item: its top if the phone has found it, otherwise a usual height
     if (!look || t0 === null || look.dir[1] > -0.05) return null;
-    const h = surface && performance.now() - surface.now < 300 ? surface.y - R.floorY : CFG.itemHeight, o = { from: look.from, dir: look.dir, h }; placeItem(o, R.floorY);
+    const h = raised(CFG.itemHeight), o = { from: look.from, dir: look.dir, h }; placeItem(o, R.floorY);
     const away = Math.hypot(o.at[0] - o.from[0], o.at[2] - o.from[2]); return look.from[1] > R.floorY + h + 0.1 && away > 0.3 && away < CFG.itemRange ? o : null;
   };
   $('item').onclick = () => {
@@ -372,7 +383,7 @@ async function record(R) {
   $('undo').onclick = () => { const u = undos.pop(); if (u) { say(u()); refresh(R); } buttons(); };
   function buttons() {
     for (const id of ['kind', 'free', 'wall']) $(id).hidden = !asking;
-    $('mark').hidden = $('item').hidden = !!asking; $('undo').hidden = !!asking || !undos.length; $('top').hidden = !!asking || !R.corners.length; drawChips();
+    $('mark').hidden = $('counter').hidden = $('item').hidden = !!asking; $('undo').hidden = !!asking || !undos.length; $('top').hidden = !!asking || !R.corners.length; drawChips();
   }
   let chipText = null;
   function drawChips() {
@@ -387,7 +398,7 @@ async function record(R) {
     const W = innerWidth, H = innerHeight, out = [];
     const screen = p => { const [x, y, z] = toCamera(M, p); return z > -0.2 ? null : [((P[0] * x + P[8] * z) / -z + 1) / 2 * W, (1 - (P[5] * y + P[9] * z) / -z) / 2 * H]; };
     for (const c of R.corners) {
-      const [a, b, d] = [0, 0.5, 1].map(k => k * (R.ceiling ?? CFG.cornerTop)).map(h => screen([c.at[0], c.at[1] + h, c.at[2]]));
+      const [a, b, d] = [0, 0.5, 1].map(k => c.h + k * ((R.ceiling ?? CFG.cornerTop) - c.h)).map(h => screen([c.at[0], c.at[1] + h, c.at[2]]));
       if (!a || !b || !d) continue;
       const colour = (...parts) => parts.every(k => !partsOf(c).includes(k) || c[k].length >= CFG.cornerViews) ? '#4cd98a' : '#ffb74d';
       out.push(svg('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: colour('low') }), svg('line', { x1: b[0], y1: b[1], x2: d[0], y2: d[1], stroke: colour('high', 'top') }));
@@ -483,7 +494,7 @@ async function record(R) {
     const ray = [PM[8] / PM[0], PM[9] / PM[5], -1], len = Math.hypot(...ray), dir = [0, 1, 2].map(i => (M[i] * ray[0] + M[4 + i] * ray[1] + M[8 + i] * ray[2]) / len);
     const reach = dir[1] < -0.05 ? (R.floorY - M[13]) / dir[1] : Infinity;
     look = { from: [M[12], M[13], M[14]], dir }; aim = reach > 0.3 && reach < CFG.cornerRange ? look : null;
-    $('aim').className = aim || itemAim() || topCorner() ? '' : 'off'; drawPosts(M, PM); drawChips(); if (now - mapAt > 200) { mapAt = now; drawMap(M); }
+    $('aim').className = aim || itemAim() || counterAim() || topCorner() ? '' : 'off'; drawPosts(M, PM); drawChips(); if (now - mapAt > 200) { mapAt = now; drawMap(M); }
 
     // guidance
     recent.push({ now, pos, rot }); while (now - recent[0].now > CFG.spinMs) recent.shift();
@@ -550,7 +561,7 @@ function finish(R) {
     sharpness: { p10: Math.round(pct(sharp, 0.1)), median: Math.round(pct(sharp, 0.5)), p90: Math.round(pct(sharp, 0.9)) }, 
     detail: { p10: share(R.photos.map(p => p.detail), 0.1), median: share(R.photos.map(p => p.detail), 0.5) }, burnt: { median: share(R.photos.map(p => p.burnt), 0.5), p90: share(R.photos.map(p => p.burnt), 0.9) },
     brightness: { p10: Math.round(pct(R.photos.map(p => p.bright), 0.1)), median: Math.round(pct(R.photos.map(p => p.bright), 0.5)) },
-    floorY: R.floorY === null ? null : r3(R.floorY), ceilingMetres: R.ceiling === null ? null : r3(R.ceiling), ceilingSpread: R.ceiling === null ? null : r3(R.ceilingSpread), corners: R.corners.map(c => ({ n: c.n, at: c.at.map(r3), lowViews: c.low.length, highViews: c.high.length, topViews: partsOf(c).includes('top') ? c.top.length : null, ceiling: c.topRay ? r3(heightAt(c, c.topRay, R.floorY)) : null, done: isDone(c) })),
+    floorY: R.floorY === null ? null : r3(R.floorY), ceilingMetres: R.ceiling === null ? null : r3(R.ceiling), ceilingSpread: R.ceiling === null ? null : r3(R.ceilingSpread), corners: R.corners.map(c => ({ n: c.n, at: c.at.map(r3), counterHeight: c.h ? r3(c.h) : null, lowViews: c.low.length, highViews: c.high.length, topViews: partsOf(c).includes('top') ? c.top.length : null, ceiling: c.topRay ? r3(heightAt(c, c.topRay, R.floorY)) : null, done: isDone(c) })),
     items: R.items.map(o => ({ n: o.n, at: o.at.map(r3), againstWall: o.wall, sides: o.sides.size, needed: needOf(o), done: itemDone(o) })), errors: R.errors
   };
   $('go').disabled = false; $('go').textContent = 'Record again'; $('done').hidden = false;
