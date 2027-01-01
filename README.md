@@ -47,14 +47,19 @@ Without Docker, the same in one command: `pip install -r requirements.txt flask`
 
 Each adds a few minutes of GPU time, and more the first time, when it is installed. If it fails, the pipeline builds the normal surface. To redo the surface of a finished run that was made with `--keep-work`: the same command with `--resume --keep-work --gpu aws --surface mapanything`. The licences of the other tools in the pipeline have not been reviewed for commercial use.
 
+**Fewer clouds in the air (optional, together with one of the two options above):** on blank walls the training often paints the wall in mid-air, close to the camera. That looks right from where the photos were taken and like a cloud from everywhere else.
+
+- `--clean`: also makes `splat/room_clean.splat`, without the splats the distance maps show to be in empty space, and with photo colours on the measured walls and floor. The viewer gets a switch; the trained model is always kept. CPU only, about half a minute, and it works on a finished run with `--resume --keep-work`. It is clearer to walk around in, but matches the photos less well from the spots they were taken from (on our room 20.4 instead of 27.2 dB, average of 9 photos), and thin furniture edges can go too.
+- `--guided`: measures the distances before the training and uses them as extra starting points and as a check (gsplat's depth loss), to keep the clouds from forming. **New: tested with simulated runs only, not yet on a GPU.** If the distances cannot be used, it trains the normal way. It needs a new training, so use a new output folder.
+
 ## Folder layout
 
 | Folder | Code | Output |
 | --- | --- | --- |
 | `1_frames/` | `video_to_frames.py` (video → sharp frames), `download_data.py` (test photos instead), `viz_features.py` (step pictures for the page) | frames go to `work/img` |
 | `2_camera_poses/` | `sfm.py` (COLMAP: where each photo was taken + sparse 3D points), `sfm_from_path.py` (same for a room recorder .zip: starts from the phone's AR path, result in metres), `export.py` (point cloud for the page) | `output/sparse_model/` (COLMAP model), `output/log.json` |
-| `3_gaussian_splat/` | `pack_for_gpu.py` (photos + COLMAP model → upload package, viewer cameras), `run_pod.py` (rent GPU, train, download, delete pod), `run_aws.py` (same on the AWS workstation), `run_dense.py` + `mapanything_job.sh`, `mapanything_depth.py`, `dmap_job.sh` (optional distance maps), `pod_server.py`, `train_job.sh`, `ckpt_to_web.py`, `ckpt_to_splat.py`, `splat_to_ply.py`, `gs_normalize.py` | `output/` (held-out comparison renders, quality stats, fly-through video, settings) |
-| `4_surface/` | `splat_to_mesh.py` (depth fusion → smooth mesh), `depth_to_mesh.py` (same from MapAnything's or DMap's distance maps), `mesh_to_web.py`, `export_desktop.py` | `output/room_surface_topography.glb` (height colours), `room_surface.obj`, `room_surface_full.ply`, previews |
+| `3_gaussian_splat/` | `pack_for_gpu.py` (photos + COLMAP model → upload package, viewer cameras), `run_pod.py` (rent GPU, train, download, delete pod), `run_aws.py` (same on the AWS workstation), `run_dense.py` + `mapanything_job.sh`, `mapanything_depth.py`, `dmap_job.sh` (optional distance maps), `distances_for_training.py` (for `--guided`), `pod_server.py`, `train_job.sh`, `ckpt_to_web.py`, `ckpt_to_splat.py`, `splat_to_ply.py`, `gs_normalize.py` | `output/` (held-out comparison renders, quality stats, fly-through video, settings) |
+| `4_surface/` | `splat_to_mesh.py` (depth fusion → smooth mesh), `depth_to_mesh.py` (same from MapAnything's or DMap's distance maps), `clean_splat.py` (for `--clean`), `mesh_to_web.py`, `export_desktop.py` | `output/room_surface_topography.glb` (height colours), `room_surface.obj`, `room_surface_full.ply`, previews |
 | `5_shapes/` | `blockout.py` (floor plane + walls + furniture boxes) | `output/room_blocks.dae` (SketchUp), `.glb`, `.obj`, `blocks.json`, plan image |
 | `6_features/` | `features.json` (what to look for: CCTV cameras by default), `detect.py` (text-prompt detector on every frame), `locate.py` (2D finds → 3D markers on the surface, merged across photos) | in the run's `features/` folder |
 | `viewer/` | `index.html` (the demo page for the test room), `splat_viewer.js`, `screenshot_viewer.js` | all data files the page loads |

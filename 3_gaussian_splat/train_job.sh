@@ -33,6 +33,12 @@ echo "== stage: train ($STEPS steps)"
 # FIXED_COLOURS=1: never switch on the view-dependent colour stages, so each splat has one colour. The web
 # viewer and the .splat file only hold that one colour, so they then show exactly what was trained.
 EXTRA=(); [ "${FIXED_COLOURS:-0}" = 1 ] && EXTRA=(--sh_degree_interval 1000000)
+# dense.tgz (only with --guided): measured distances, as extra starting points and as a check while training
+if [ -f "$WS/dense.tgz" ]; then
+  echo "== stage: distances for the training"
+  if python "$WS/distances_for_training.py" "$WS/data" "$WS/dense.tgz" "$GS/examples"; then EXTRA+=(--depth_loss --depth_lambda "${DEPTH_LAMBDA:-0.05}")
+  else echo "GUIDE_FAILED: training without the distances"; rm -f "$WS/data/dense.npz"; fi
+fi
 START=$(date +%s)
 python simple_trainer.py default --data_dir "$WS/data" --data_factor 1 --result_dir "$WS/out" \
   --max_steps "$STEPS" --eval_steps "$STEPS" --save_steps "$STEPS" --disable_viewer ${EXTRA[@]+"${EXTRA[@]}"}

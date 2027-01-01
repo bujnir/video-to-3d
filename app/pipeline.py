@@ -10,6 +10,9 @@ Usage:
     --surface  splat (default: from the trained model) or, for fuller walls and floors (needs --gpu aws),
             mapanything (distance maps from MapAnything, Apache-2.0) or dmap (from DMap; its model weights are for
             NON-COMMERCIAL use only)
+    --clean  with --surface mapanything or dmap: also make a version of the photo-real model without the clouds that hang
+            in the air, with photo colours on the measured walls. The viewer can switch; the trained model is always kept
+    --guided  with --surface mapanything or dmap: measure the distances before the training and train with them
     --gpu   runpod (default, rents a GPU) or aws (your gpu-compute workstation; run `gpu login` first)
   The RunPod key is read from the RUNPOD_API_KEY environment variable and is only passed to
   the GPU step; it is never written to disk or to the logs.
@@ -41,7 +44,11 @@ ap.add_argument('--no-features', action='store_true', help='skip step 6 (finding
 ap.add_argument('--fixed-colours', action='store_true', help='train one colour per splat instead of colours that change with the viewing angle')
 ap.add_argument('--surface', choices=['splat', 'mapanything', 'dmap'], default='splat',
                 help='how to build the smooth surface; mapanything and dmap need --gpu aws; dmap uses model weights that are for non-commercial use only')
+ap.add_argument('--clean', action='store_true', help='also make a version of the photo-real model without clouds in the air (needs --surface mapanything or dmap)')
+ap.add_argument('--guided', action='store_true', help='use the measured distances in the training (needs --surface mapanything or dmap, and --gpu aws)')
 args = ap.parse_args()
+if (args.clean or args.guided) and args.surface == 'splat': ap.error('--clean and --guided need --surface mapanything or --surface dmap')
+if args.guided and args.gpu != 'aws': ap.error('--guided needs --gpu aws')
 if args.surface != 'splat' and args.gpu != 'aws' and not (args.resume and (Path(args.out) / '_work' / args.surface / 'results.tgz').exists()):
     ap.error(f'--surface {args.surface} needs --gpu aws')
 
@@ -153,7 +160,7 @@ def gpu():
     feat = [] if args.no_features else ['--features', args.features]  # step 6a runs on the GPU too, while we have it
     if args.fixed_colours: feat.append('--fixed-colours')
     if args.gpu == 'aws':  # the team's AWS workstation (gpu-compute); same job, same results
-        run([PY, '3_gaussian_splat/run_aws.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat, *(['--dense', args.surface, work / args.surface] if args.surface != 'splat' else [])])
+        run([PY, '3_gaussian_splat/run_aws.py', work / 'gpu_in' / 'data.tgz', work / 'gpu_out', args.steps, *feat, *(['--dense', args.surface, work / args.surface] if args.surface != 'splat' else []), *(['--guided'] if args.guided else [])])
     else:
         if not os.environ.get('RUNPOD_API_KEY'):
             raise RuntimeError('No RunPod API key was given.')
@@ -209,6 +216,20 @@ def features():
     log('    ' + (', '.join(f'{v} x {k}' for k, v in s.items()) or 'nothing to look for'))
 
 
+def clean_model(m_per_unit):
+    """room_clean.splat and its viewer parts in _work/clean; False when it was not asked for or did not work."""
+    c = work / 'clean'; shutil.rmtree(c, ignore_errors=True)
+    if not args.clean: return False
+    tgz = work / args.surface / 'results.tgz'
+    if json.load(open(work / 'mesh' / 'mesh_stats.json')).get('method') != args.surface or not tgz.exists():
+        log('    no measured surface, so the clouds stay in'); return False
+    try:
+        run([PY, '4_surface/clean_splat.py', work / 'gpu_out' / 'res' / 'room.splat', tgz, work / 'gpu_in' / 'splat_view.json', work / 'mesh' / 'mesh.ply',
+             work / 'shapes' / 'blocks.json', work / 'img', c, *([m_per_unit] if m_per_unit else [])]); return True
+    except RuntimeError as e:
+        log(f'    {e}'); log('    the clouds could not be removed; keeping the model as trained'); return False
+
+
 def package():
     res, gi, sh, web, ft = work / 'gpu_out' / 'res', work / 'gpu_in', work / 'shapes', work / 'web', work / 'features'
     d = {k: out / k for k in ('viewer', 'splat', 'surface', 'shapes', 'cameras')}
@@ -244,8 +265,16 @@ def package():
     elif (d['viewer'] / 'features.json').exists():
         (d['viewer'] / 'features.json').unlink()
 
+    # with the recorder's path the camera model is in metres; the other models are scaled by the splat trainer
+    sfm = json.load(open(work / 'sfm' / 'log.json'))
+    m_per_unit = round(1 / json.load(open(gi / 'world_transform.json'))['scale'], 4) if sfm.get('units') == 'metres' else None
     # viewer data
     v = d['viewer']
+    for p in (d['splat'] / 'room_clean.splat', *(v / f'clean_part{k}.b64.txt' for k in (0, 1))): p.unlink(missing_ok=True)
+    cleaned = clean_model(m_per_unit)
+    if cleaned:
+        shutil.copy(work / 'clean' / 'room_clean.splat', d['splat'] / 'room_clean.splat')
+        for k in (0, 1): (v / f'clean_part{k}.b64.txt').write_text(base64.b64encode((work / 'clean' / f'clean_part{k}.bin').read_bytes()).decode())
     shutil.copy(ROOT / 'app' / 'viewer_template.html', v / 'index.html')
     for k in (0, 1):
         (v / f'room_part{k}.b64.txt').write_text(base64.b64encode((res / 'web' / f'room_part{k}.bin').read_bytes()).decode())
@@ -259,21 +288,20 @@ def package():
     conv = json.load(open(res / 'web' / 'web_convert.json'))
     run_info = json.load(open(work / 'gpu_out' / 'gpu_run.json'))
     mesh_info = json.load(open(work / 'mesh' / 'mesh_stats.json')); web_info = json.load(open(web / 'room_mesh_web.json'))
-    sfm = json.load(open(work / 'sfm' / 'log.json')); blk = json.load(open(sh / 'blocks_stats.json'))
+    blk = json.load(open(sh / 'blocks_stats.json'))
     tsec = float(open(res / 'train_seconds.txt').read().split()[-1]) if (res / 'train_seconds.txt').exists() else 0
     json.dump({'splats_total': conv['splats_total'], 'splats_shown': conv['splats_shown'], 'psnr': round(val['psnr'], 1),
                'ssim': round(val['ssim'], 3), 'lpips': round(val['lpips'], 3), 'train_min': round(tsec / 60),
-               'cost': f"${run_info['est_cost_usd']}", 'mb': round(sum(conv['part_bytes']) / 1e6, 1), 'gpu': run_info['gpu']},
+               'cost': f"${run_info['est_cost_usd']}", 'mb': round(sum(conv['part_bytes']) / 1e6, 1), 'gpu': run_info['gpu'], 'clean': cleaned},
               open(v / 'splat_stats.json', 'w'))
     json.dump({'triangles': web_info['triangles'], 'vertices': web_info['vertices'], 'minutes': timings.get(STEPS[4])}, open(v / 'mesh_stats.json', 'w'))
 
-    # with the recorder's path the camera model is in metres; the other models are scaled by the splat trainer
-    m_per_unit = round(1 / json.load(open(gi / 'world_transform.json'))['scale'], 4) if sfm.get('units') == 'metres' else None
     stats = {'metres_per_unit': m_per_unit, 'frames_used': sfm.get('images'), 'cameras_solved': sfm['reg_images'], 'points3D': sfm['points3D'],
              'splats': conv['splats_total'], 'psnr': round(val['psnr'], 1), 'ssim': round(val['ssim'], 3),
              'surface_triangles': web_info['triangles'], 'shape_boxes': blk['boxes'], 'shape_objects': blk['objects'],
              'features_found': feat['summary'] if feat else None}
     groups = [('Photo-real model (Gaussian splat)', 'splat', {'room.splat': 'open at superspl.at/editor or other splat viewers',
+              'room_clean.splat': 'same, without the clouds in the air and with painted walls',
               'room.ply': 'standard 3D Gaussian Splatting file (SuperSplat, Postshot, Blender add-ons)',
               'flythrough.mp4': 'video rendered from the model'}),
               ('Smooth surface', 'surface', {'surface_topography.glb': 'mesh with height colours (Blender, Windows 3D Viewer)',
@@ -285,7 +313,7 @@ def package():
               ('Cameras', 'cameras', {'points.ply': 'sparse 3D point cloud', 'cameras.json': 'camera positions used by the viewer'})]
     files = [{'group': g, 'items': [{'path': f'{folder}/{f}', 'what': w, 'mb': mb(out / folder / f)} for f, w in items.items() if (out / folder / f).exists()]}
              for g, folder, items in groups]
-    report = {'name': name, 'input': src.name, 'created': time.strftime('%Y-%m-%d %H:%M'), 'settings': {'fps': args.fps, 'steps': args.steps, 'width': args.width, 'fixed_colours': args.fixed_colours, 'surface': mesh_info.get('method', 'splat')},
+    report = {'name': name, 'input': src.name, 'created': time.strftime('%Y-%m-%d %H:%M'), 'settings': {'fps': args.fps, 'steps': args.steps, 'width': args.width, 'fixed_colours': args.fixed_colours, 'surface': mesh_info.get('method', 'splat'), 'guided': run_info.get('guided', False), 'clean': cleaned},
               'stats': stats, 'gpu': run_info, 'minutes_per_step': timings, 'files': files}
     json.dump(report, open(out / 'report.json', 'w'), indent=1); shutil.copy(out / 'report.json', v / 'report.json')
 

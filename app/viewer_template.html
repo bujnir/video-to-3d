@@ -73,6 +73,7 @@ figcaption{font-size:.85rem;color:var(--muted);margin-top:8px;max-width:65ch}
 .chips{display:flex;flex-wrap:wrap;gap:8px 18px;font:400 .8rem/1.3 var(--f-mono);font-variant-numeric:tabular-nums}
 .chips b{display:block;color:#FFFFFF;font-weight:500;font-size:1rem}
 .vbtns{display:flex;gap:8px;flex-wrap:wrap}
+.vbtns[hidden]{display:none}
 button{font:600 .82rem/1 var(--f-body);padding:9px 14px;border-radius:5px;border:1px solid #3A4A58;background:#17212A;color:#E8EEF3;cursor:pointer}
 button:hover{border-color:#FF7A3D}
 button[aria-pressed="true"]{background:#FF7A3D;border-color:#FF7A3D;color:#160A04}
@@ -155,6 +156,10 @@ li+li{margin-top:4px}
         <div><b data-s="psnr">–</b>match to unseen photos, dB</div>
         <div><b data-s="cost">–</b>GPU cost</div>
       </div>
+      <div class="vbtns if-clean" role="group" aria-label="Which version of the model to show" hidden>
+        <button type="button" data-model="clean" aria-pressed="true">Clouds removed</button>
+        <button type="button" data-model="trained" aria-pressed="false">As trained</button>
+      </div>
       <div class="vbtns">
         <button id="sp-fly" type="button" aria-pressed="false">Fly the camera path</button>
         <button id="sp-prev" type="button">Previous photo</button>
@@ -163,6 +168,7 @@ li+li{margin-top:4px}
     </div>
   </div>
   <p class="lead" style="font-size:1rem">A Gaussian splat: <span data-s="splats_shown">–</span> small coloured 3D blobs trained to match the video frames. "Previous" and "Next" jump to the exact spot each frame was taken from; drag to look around from anywhere else.</p>
+  <p class="lead if-clean" style="font-size:1rem" hidden>"Clouds removed" takes out blobs hanging in space that the distance maps show is empty, and paints the measured walls and floor with colours from the photos. It is clearer when you move around the room; black patches are places the scan did not measure. "As trained" is closer to the photos at the exact spots they were taken from, and the match figure is for that version.</p>
   <figure style="margin:0">
     <img id="sp-compare" src="compare.jpg" alt="A real photo of the room next to the splat's render from the same position" loading="lazy">
     <figcaption>Left: a video frame the model never saw during training. Right: the model rendered from the same position. Average match on all held-out frames: <span data-s="psnr">–</span> dB PSNR (higher is better; above 25 is good, above 30 is excellent).</figcaption>
@@ -497,11 +503,12 @@ onmessage = (e) => {
     // parts may be shipped as base64 text, since artifact hosting serves text but not raw binary
     const b64ToBuf = (t) => { const bin = atob(t.trim()); const u = new Uint8Array(bin.length); for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j); return u.buffer; };
     status('Loading the 3D model…');
-    const urls = opts.parts || [opts.splatUrl];
-    let loaded = 0;
-    Promise.all(urls.map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(r.status); return u.endsWith('.txt') ? r.text().then(b64ToBuf) : r.arrayBuffer(); })
-      .then((b) => { loaded++; if (loaded < urls.length) status(`Loading the 3D model… ${loaded} of ${urls.length}`); return b; })))
+    let turn = 0, texs = [];
+    const load = (urls) => { const my = ++turn; let loaded = 0; status('Loading the 3D model…');
+    return Promise.all(urls.map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(r.status); return u.endsWith('.txt') ? r.text().then(b64ToBuf) : r.arrayBuffer(); })
+      .then((b) => { loaded++; if (my === turn && loaded < urls.length) status(`Loading the 3D model… ${loaded} of ${urls.length}`); return b; })))
     .then((bufs) => {
+      if (my !== turn) return;
       // decode every part into one list of splats
       const parts = bufs.map((buf) => {
         if (!opts.parts) return { kind: 'splat', buf, n: Math.floor(buf.byteLength / 32) };
@@ -548,18 +555,20 @@ onmessage = (e) => {
             p.Cc[4*k], p.Cc[4*k+1], p.Cc[4*k+2], p.Cc[4*k+3]);
         }
       }
-      tex(gl, 0, gl.RGBA32F, gl.RGBA, gl.FLOAT, TW, TH, A); gl.uniform1i(U('uA'), 0);
-      tex(gl, 1, gl.RGBA32F, gl.RGBA, gl.FLOAT, TW, TH, B); gl.uniform1i(U('uB'), 1);
-      tex(gl, 2, gl.RGBA32F, gl.RGBA, gl.FLOAT, TW, TH, C); gl.uniform1i(U('uC'), 2);
-      tex(gl, 3, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, TW, TH, col); gl.uniform1i(U('uCol'), 3);
+      texs.forEach(t => gl.deleteTexture(t)); texs = [];
+      texs[0] = tex(gl, 0, gl.RGBA32F, gl.RGBA, gl.FLOAT, TW, TH, A); gl.uniform1i(U('uA'), 0);
+      texs[1] = tex(gl, 1, gl.RGBA32F, gl.RGBA, gl.FLOAT, TW, TH, B); gl.uniform1i(U('uB'), 1);
+      texs[2] = tex(gl, 2, gl.RGBA32F, gl.RGBA, gl.FLOAT, TW, TH, C); gl.uniform1i(U('uC'), 2);
+      texs[3] = tex(gl, 3, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, TW, TH, col); gl.uniform1i(U('uCol'), 3);
       worker.postMessage({ pos }, [pos.buffer]);
-      ready = true; dirty = true; status('');
-    }).catch(() => status('Could not load the 3D model.'));
+      sortedCount = 0; lastSortView = null; ready = true; dirty = true; status('');
+    }).catch(() => { if (my === turn) status('Could not load the 3D model.'); }); };
+    load(opts.parts || [opts.splatUrl]);
     new ResizeObserver(() => { dirty = true; }).observe(canvas);
     requestAnimationFrame(frame);
 
     return {
-      count: () => n,
+      count: () => n, load,
       fly(on) { mode = on ? 'fly' : 'photo'; if (!on) photoView = view; dirty = true; },
       reset() { mode = 'photo'; photoView = camView(start); dirty = true; },
       photo(k) { mode = 'photo'; photoView = camView(k); dirty = true; },
@@ -574,13 +583,18 @@ onmessage = (e) => {
   const st = document.getElementById('sp-status');
   const setStatus = t => { st.textContent = t; st.hidden = !t; };
   const fmt = n => typeof n === 'number' ? n.toLocaleString('en-US') : n;
-  fetch('splat_stats.json').then(r => r.json()).then(s => {
+  const MODELS = { clean: ['clean_part0.b64.txt', 'clean_part1.b64.txt'], trained: ['room_part0.b64.txt', 'room_part1.b64.txt'] };
+  const stats = fetch('splat_stats.json').then(r => r.json()); // .clean: this run also has a version without clouds
+  stats.then(s => {
     document.querySelectorAll('[data-s]').forEach(el => { const v = s[el.dataset.s]; if (v !== undefined) el.textContent = fmt(v); });
   }).catch(() => {});
   if (!window.SplatViewer) { setStatus('3D viewer could not start.'); return; }
-  fetch('splat_view.json').then(r => r.json()).then(v => {
-    const sv = SplatViewer(document.getElementById('splat'), { parts: ['room_part0.b64.txt', 'room_part1.b64.txt'], view: v, onStatus: setStatus });
+  Promise.all([fetch('splat_view.json').then(r => r.json()), stats.then(s => !!s.clean, () => false)]).then(([v, clean]) => {
+    const sv = SplatViewer(document.getElementById('splat'), { parts: clean ? MODELS.clean : MODELS.trained, view: v, onStatus: setStatus });
     if (!sv) return;
+    document.querySelectorAll('.if-clean').forEach(el => { el.hidden = !clean; });
+    const pick = [...document.querySelectorAll('[data-model]')];
+    pick.forEach(b => b.addEventListener('click', () => { if (b.getAttribute('aria-pressed') === 'true') return; pick.forEach(o => o.setAttribute('aria-pressed', o === b)); sv.load(MODELS[b.dataset.model]); }));
     let k = sv.start;
     const fly = document.getElementById('sp-fly');
     fly.addEventListener('click', () => { const on = fly.getAttribute('aria-pressed') !== 'true'; fly.setAttribute('aria-pressed', on); fly.textContent = on ? 'Stop' : 'Fly the camera path'; sv.fly(on); });

@@ -1,6 +1,8 @@
 """Train a Gaussian splat on your AWS GPU workstation (the team's gpu-compute setup), like run_pod.py.
 
-Usage:  python run_aws.py data.tgz out_dir [steps] [--features features.json] [--fixed-colours] [--dense dmap|mapanything dense_out_dir]
+Usage:  python run_aws.py data.tgz out_dir [steps] [--features features.json] [--fixed-colours] [--dense dmap|mapanything dense_out_dir [--guided]]
+  --dense also measures a distance map per photo in the same session (run_dense.py), after the training. With --guided it
+  comes first (or dense_out_dir/results.tgz is reused) and the training uses the distances (distances_for_training.py).
   Same arguments and the same results as run_pod.py (results.tgz + gpu_run.json), so the rest of
   the pipeline does not care which one ran.
 Needs the `gpu` command from gpu-compute, set up once (`gpu setup`), and a login from the last 12 h:
@@ -70,14 +72,14 @@ def status():
     return (state.group(1) if state else '?'), (itype.group(2) if itype else '?'), (itype.group(1) if itype else '?')
 
 
-def main(data_tgz, out_dir, steps=15000, features=None, fixed=False, dense=None):
+def main(data_tgz, out_dir, steps=15000, features=None, fixed=False, dense=None, guided=False):
     os.makedirs(out_dir, exist_ok=True)
     t0 = time.time()
     state, itype, iid = status()
     started = state != 'running'
     rate = USD_PER_HOUR.get(itype, 0.0)
     print(f'AWS workstation {iid} ({itype}, ~${rate:.2f}/h) is {state}', flush=True)
-    ok, gpu_name, t_run = False, itype, None
+    ok, gpu_name, t_run, guide_ok = False, itype, None, False
     try:
         if started:
             print('starting it (gpu up, 1-2 min)…', flush=True)
@@ -85,12 +87,24 @@ def main(data_tgz, out_dir, steps=15000, features=None, fixed=False, dense=None)
                 raise RuntimeError('`gpu up` failed (see above). If AWS has no capacity right now, try again in a few minutes.')
         t_run = time.time()
         # keep the idle auto-stop away during setup (no GPU use yet); cleared at the end
-        r = ssh(f'mkdir -p ~/{REMOTE} && cd ~/{REMOTE} && docker rm -f {CONTAINER} >/dev/null 2>&1; rm -f job.log job.exit results.tgz detect.py features.json splat_view.json'
+        r = ssh(f'mkdir -p ~/{REMOTE} && cd ~/{REMOTE} && docker rm -f {CONTAINER} >/dev/null 2>&1; rm -f job.log job.exit results.tgz detect.py features.json splat_view.json dense.tgz'
                 f' && sudo touch -d @{int(time.time()) + 4 * 3600} /run/gpu-keepalive && nvidia-smi --query-gpu=name --format=csv,noheader')
         if r.returncode != 0:
             raise RuntimeError(f'cannot reach the workstation over ssh: {(r.stderr or r.stdout).strip()[-300:]}')
         gpu_name = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else itype
+        guide = None
+        if dense and guided:
+            guide = os.path.join(dense[1], 'results.tgz')
+            try:
+                import run_dense
+                if not os.path.exists(guide): run_dense.job(dense[0], data_tgz, dense[1])
+            except Exception as e:
+                print(f'DENSE_FAILED ({dense[0]}): {e}\ntraining without the distances', flush=True); guide = None
+            # the distance job set its own, shorter keep-alive
+            ssh(f'sudo touch -d @{int(time.time()) + 4 * 3600} /run/gpu-keepalive')
         print(f'GPU: {gpu_name}. Uploading data', flush=True)
+        if guide:
+            scp(guide, f'{HOST}:{REMOTE}/dense.tgz'); scp(os.path.join(HERE, 'distances_for_training.py'), f'{HOST}:{REMOTE}/')
         files = [data_tgz] + [os.path.join(HERE, n) for n in ('ckpt_to_web.py', 'ckpt_to_splat.py', 'train_job.sh')]
         scp(files, f'{HOST}:{REMOTE}/')
         if features:  # the job runs the detector when detect.py is there
@@ -124,13 +138,16 @@ def main(data_tgz, out_dir, steps=15000, features=None, fixed=False, dense=None)
         full = ssh(f'tail -n 250 ~/{REMOTE}/job.log').stdout
         if code.strip() != '0' or 'ALL_DONE' not in full:
             raise RuntimeError('GPU job failed. Last log lines:\n' + full[-3000:])
+        if guide:
+            guide_ok = 'GUIDE_FAILED' not in ssh(f'grep -a GUIDE_FAILED ~/{REMOTE}/job.log').stdout
+            print('training used the measured distances' if guide_ok else 'the distances could not be used; trained the normal way', flush=True)
         if features:
             print('features: ' + ('found on the GPU' if 'FEATURES_FAILED' not in full and '== stage: features' in full
                                   else 'GPU detection failed, the pipeline will run it on the CPU'), flush=True)
         print('downloading results', flush=True)
         scp(f'{HOST}:{REMOTE}/results.tgz', os.path.join(out_dir, 'results.tgz'))
         ok = True
-        if dense:  # (method, folder), while the machine is on; the trained model is already safe, so a failure here is only reported
+        if dense and not guided:  # (method, folder), while the machine is on; the trained model is already safe, so a failure here is only reported
             try:
                 import run_dense
                 run_dense.job(dense[0], data_tgz, dense[1])
@@ -151,7 +168,7 @@ def main(data_tgz, out_dir, steps=15000, features=None, fixed=False, dense=None)
             print('workstation was already running before, so it is left running (it stops itself when idle)', flush=True)
         mins = (time.time() - (t_run or t0)) / 60
         json.dump({'gpu': gpu_name, 'backend': 'aws', 'instance': iid, 'instance_type': itype, 'usd_per_hour': rate,
-                   'minutes': round(mins, 1), 'est_cost_usd': round(rate * mins / 60, 2), 'steps': int(steps), 'fixed_colours': fixed, 'ok': ok},
+                   'minutes': round(mins, 1), 'est_cost_usd': round(rate * mins / 60, 2), 'steps': int(steps), 'fixed_colours': fixed, 'guided': guide_ok, 'ok': ok},
                   open(os.path.join(out_dir, 'gpu_run.json'), 'w'), indent=1)
 
 
@@ -159,9 +176,11 @@ if __name__ == '__main__':
     a = sys.argv[1:]; feat = None
     fixed = '--fixed-colours' in a  # one colour per splat, whatever the viewing angle
     if fixed: a.remove('--fixed-colours')
+    guided = '--guided' in a
+    if guided: a.remove('--guided')
     dense = None
     if '--dense' in a:
         k = a.index('--dense'); dense = a[k + 1], a[k + 2]; del a[k:k + 3]
     if '--features' in a:
         k = a.index('--features'); feat = a[k + 1]; del a[k:k + 2]
-    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat, fixed, dense)
+    main(a[0], a[1], int(a[2]) if len(a) > 2 else 15000, feat, fixed, dense, guided)
