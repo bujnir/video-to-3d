@@ -50,7 +50,7 @@ Each adds a few minutes of GPU time, and more the first time, when it is install
 **Fewer clouds in the air (optional, together with one of the two options above):** on blank walls the training often paints the wall in mid-air, close to the camera. That looks right from where the photos were taken and like a cloud from everywhere else.
 
 - `--clean`: also makes `splat/room_clean.splat`, without the splats the distance maps show to be in empty space, and with photo colours on the measured walls and floor. The viewer gets a switch; the trained model is always kept. CPU only, about half a minute, and it works on a finished run with `--resume --keep-work`. It is clearer to walk around in, but matches the photos less well from the spots they were taken from (on our room 20.4 instead of 27.2 dB, average of 9 photos), and thin furniture edges can go too.
-- `--guided`: measures the distances before the training and uses them as extra starting points and as a check (gsplat's depth loss), to keep the clouds from forming. **New: tested with simulated runs only, not yet on a GPU.** If the distances cannot be used, it trains the normal way. It needs a new training, so use a new output folder.
+- `--guided`: measures the distances before the training and uses them as extra starting points and as a check (gsplat's depth loss), to keep the clouds from forming. On our room (AWS L4, one run) the match to unseen photos went from 25.1 to 27.8 dB (better on 19 of 29 photos; three photos make up much of the gain) and training took about half as long again. It does not remove the clouds by itself: use it together with `--clean`. If the distances cannot be used, it trains the normal way. It needs a new training, so use a new output folder.
 
 ## Folder layout
 
